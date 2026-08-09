@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 import functools
 import sys
 sys.path.append('.')
@@ -10,7 +11,7 @@ import pickle
 import h5py as hdf
 import datetime, shutil
 from DMCpy.FileStructure import shallowRead, HDFTranslationAlternatives, HDFTranslation, HDFCounts
-
+from scipy.optimize import curve_fit
 import DMCpy
 
 
@@ -1021,15 +1022,15 @@ def merge(dataFilesList,saveFileName,directory=None, A3Tolerance=0.05, A4Toleran
         process.attrs['NX_class']=b'NXprocess'
         proc = process.create_group('DMCpy_algorithm_merge')
         proc.attrs['NX_class']=b'NXprocess'
-        author= proc.create_dataset('author',shape=(1,),dtype='S70',data=np.string_('DMCpy'))
+        author= proc.create_dataset('author',shape=(1,),dtype='S70',data=np.bytes_('DMCpy'))
         author.attrs['NX_class']=b'NX_CHAR'
-        author= proc.create_dataset('version',shape=(1,),dtype='S70',data=np.string_(DMCpy.__version__))
+        author= proc.create_dataset('version',shape=(1,),dtype='S70',data=np.bytes_(DMCpy.__version__))
         author.attrs['NX_class']=b'NX_CHAR'
         
-        date= proc.create_dataset('date',shape=(1,),dtype='S70',data=np.string_(datetime.datetime.now()))
+        date= proc.create_dataset('date',shape=(1,),dtype='S70',data=np.bytes_(datetime.datetime.now()))
         date.attrs['NX_class']=b'NX_CHAR'
         
-        description = proc.create_dataset('description',shape=(1,),dtype='S70',data=np.string_('Merging of equivalent data files where only A3 differs.'))
+        description = proc.create_dataset('description',shape=(1,),dtype='S70',data=np.bytes_('Merging of equivalent data files where only A3 differs.'))
         description.attrs['NX_class']=b'NX_CHAR'
         
         
@@ -1149,3 +1150,13 @@ def findOrthogonalBasis(v1,v2,v3,B):
     p2Q = np.dot(B,p2)
     p3 = LengthOrder(np.dot(np.linalg.inv(B),np.cross(p1Q,p2Q)))      
     return np.asarray([p1,p2,p3])
+
+# def Gaussian
+def gauss(x, H, A, x0, sigma):
+    return H + A * np.exp(-(x - x0) ** 2 / (2 * sigma ** 2))
+
+def gauss_fit(x, y):
+    mean = sum(x * y) / sum(y)
+    sigma = np.sqrt(sum(y * (x - mean) ** 2) / sum(y))
+    popt, pcov = curve_fit(gauss, x, y, p0=[min(y), max(y), mean, sigma])
+    return popt

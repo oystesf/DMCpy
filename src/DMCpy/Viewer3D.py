@@ -1,10 +1,12 @@
-
+# SPDX-License-Identifier: MPL-2.0
 import warnings
 import sys
 import matplotlib.gridspec
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.widgets import Slider
+import matplotlib
+pltversion = float('.'.join(matplotlib.__version__.split('.')[:2]))
 from DMCpy import  _tools
 
 import functools
@@ -330,16 +332,20 @@ class Viewer3D(object):
     def plot(self):
         self.text.set_text(self.stringValue())
         try:
-            self.im.set_array(self.emptyData)
+            pass
+            #self.im.set_array(self.emptyData)
         except TypeError:
             pass
         if self._axesChanged:
-            tempData = np.ma.array(self.im.get_array().T)
-            tempData.mask = np.zeros_like(tempData,dtype=bool)
-            self.im.set_array(tempData)
+            if pltversion>3.69:
+                tempData = np.ma.array(self.im.get_array())
+            else:
+                tempData = np.ma.array(self.im.get_array().T)
+            tempData.mask = np.ones_like(tempData,dtype=bool)
+            self.im.set_array(tempData.T)
             self._axesChanged = False
         else:
-            self.im.set_array(self.masked_array[:,:,self.value].T.flatten())
+            self.im.set_array(self.masked_array[:,:,int(self.value)].T.flatten())
         self.im.set_clim(self.caxis)
         self.ax.set_position(self.figpos)
         
@@ -454,7 +460,7 @@ def reloadslider(self,axis): # pragma: no cover
     self.setAxis(axis)
     self.Energy_slider.set_val(0)
     self.Energy_slider.label.remove()
-    self.Energy_slider.disconnect(self.Energy_slider.cids[0])
+    self.Energy_slider.disconnect_events()#self.Energy_slider.disconnect(self.Energy_slider.cids[0])
     self.Energy_slider.vline.set_visible(False)
     
     del self.Energy_slider

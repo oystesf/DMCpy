@@ -30,9 +30,9 @@ copyright = u'2023, Jakob Lass & Øystein Slagtern Fjellvåg'
 author = u'Jakob Lass'
 
 # The short X.Y version
-version = u'version=0.9.0'
+version = u'1.0.4'
 # The full version, including alpha/beta/rc tags
-release = u'version=0.9.0'
+release = u'1.0.4'
 
 
 

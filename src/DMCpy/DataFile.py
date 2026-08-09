@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 import h5py as hdf
 import datetime
 from h5py._hl import attrs
@@ -8,6 +9,7 @@ import pandas as pd
 import DMCpy
 import os.path
 from DMCpy import InteractiveViewer
+from DMCpy.TasUBlibDEG import converterToA3A4Z
 
 import warnings
 
@@ -125,10 +127,9 @@ def getInstrument(file):
     return file.get(location)
 
 
-@KwargChecker(include=['radius','twoTheta','verticalPosition','twoThetaPosition']+list(HDFTranslation.keys()))
-def loadDataFile(fileLocation=None,fileType='Unknown',unitCell=None,**kwargs):
+@KwargChecker(include=['radius','twoTheta','verticalPosition','twoThetaPosition','forcePowder','sampleOffsetZ']+list(HDFTranslation.keys()))
+def loadDataFile(fileLocation=None,fileType='Unknown',unitCell=None,forcePowder=False,**kwargs):
     """Load DMC data file, either powder or single crystal data.
-    
     
     """
     if fileLocation is None:
@@ -153,7 +154,7 @@ def loadDataFile(fileLocation=None,fileType='Unknown',unitCell=None,**kwargs):
     if A3 is None: # there is no A3 values at all
         T = 'powder'
         
-    elif len(A3) == 1 and se_r.any() is None:
+    elif (len(A3) == 1 and bool(se_r.any()) is False) or forcePowder:
         T = 'powder'
     else:
         T = 'singlecrystal'
@@ -161,7 +162,7 @@ def loadDataFile(fileLocation=None,fileType='Unknown',unitCell=None,**kwargs):
     ## here be genius function to determine type of data
     
     if fileType.lower() == 'powder' or T == 'powder':
-        df = PowderDataFile(fileLocation,unitCell=unitCell)
+        df = PowderDataFile(fileLocation,unitCell=unitCell,forcePowder=forcePowder)
     elif fileType.lower() == 'singlecrystal' or T == 'singlecrystal':
         df = SingleCrystalDataFile(fileLocation,unitCell=unitCell)
     else:
@@ -176,6 +177,12 @@ def loadDataFile(fileLocation=None,fileType='Unknown',unitCell=None,**kwargs):
     if not 'verticalPosition' in kwargs:
         kwargs['verticalPosition'] = np.linspace(-0.1,0.1,repeats,endpoint=True)
 
+    if 'sampleOffsetZ' in kwargs:
+        temp_sampleOffsetZ = kwargs['sampleOffsetZ']
+        del kwargs['sampleOffsetZ']
+    else:
+        temp_sampleOffsetZ = None
+
     # Overwrite parameters provided in the kwargs
     for key,item in kwargs.items():
         setattr(df,key,item)
@@ -188,9 +195,12 @@ def loadDataFile(fileLocation=None,fileType='Unknown',unitCell=None,**kwargs):
     elif 'twoTheta' in kwargs:
         df.twoTheta = kwargs['twoTheta']
     
-    df.initializeQ()
+    if temp_sampleOffsetZ is None:
+        df.initializeQ()
+    else:
+        df.sampleOffsetZ = temp_sampleOffsetZ
     df.loadNormalization()
-    
+
     year,month,date = [int(x) for x in df.startTime.replace('T',' ').split(' ')[0].split('-')]
     if year == 2022:
         df.mask[0,-2,:] = True
@@ -205,9 +215,10 @@ def loadDataFile(fileLocation=None,fileType='Unknown',unitCell=None,**kwargs):
 
 class DataFile(object):
     @KwargChecker()
-    def __init__(self, file=None,unitCell=None):
+    def __init__(self, file=None,unitCell=None,forcePowder=False):
         self.fileType = 'DataFile'
         self._twoThetaOffset = 0.0
+        self.monochromatorDistance = 2.82 # 
         self._counts = None
         self._background = None
 
@@ -224,7 +235,7 @@ class DataFile(object):
                 raise FileNotFoundError('Provided file path "{}" not found.'.format(file))
 
     @KwargChecker()
-    def loadFile(self,filePath,unitCell=None):
+    def loadFile(self,filePath,unitCell=None,forcePowder=False):
         if not os.path.exists(filePath):
             raise FileNotFoundError('Provided file path "{}" not found.'.format(filePath))
 
@@ -422,12 +433,30 @@ class DataFile(object):
         self._Ki = 2*np.pi/wavelength
         self.calculateQ()
     
+    @property
+    def sampleOffsetZ(self):
+        return self._sampleOffsetZ
+
+    @sampleOffsetZ.getter
+    def sampleOffsetZ(self):
+        if not hasattr(self,'_sampleOffsetZ'):
+            self._sampleOffsetZ =  0.0
+        return self._sampleOffsetZ
+
+    @sampleOffsetZ.setter
+    def sampleOffsetZ(self,sampleOffsetZ):
+        self._sampleOffsetZ = sampleOffsetZ
+        self.initializeQ()
+        self.calculateQ()
+        
     def calculateQ(self):
         """Calculate Q and qx,qy,qz using the current A3 values"""
         if not (hasattr(self,'Ki') and hasattr(self,'twoTheta')
                 and hasattr(self,'alpha') and hasattr(self,'A3')):
             return 
-        self.ki = np.array([0.0,self.Ki,0.0]) # along ki=2pi/lambda with y (Lumsden2005)
+
+        self.neu = np.rad2deg(np.arctan2(self.sampleOffsetZ,self.monochromatorDistance))
+        self.ki = np.array([0.0,np.cos(np.deg2rad(self.neu)),np.sin(np.deg2rad(self.neu))])*self.Ki# along ki=2pi/lambda with y (Lumsden2005)
         self.ki.shape = (3,1,1)
 
         self.kf = self.Ki*self.pixelPosition/np.linalg.norm(self.pixelPosition,axis=0)
@@ -447,7 +476,6 @@ class DataFile(object):
             self.Q = np.array([np.linalg.norm(self.qLocal,axis=0)])
 
         #self.correctedTwoTheta = 2.0*np.rad2deg(np.arcsin(self.wavelength*self.Q[0]/(4*np.pi)))[np.newaxis].repeat(self.Q.shape[0],axis=0)
-        
         
 
     def generateMask(self,maskingFunction = maskFunction, replace=True, **pars):
@@ -507,6 +535,8 @@ class DataFile(object):
 
             - All other key word arguments are passed on to plotting routine
 
+        Returns:
+            - ax (matplotlib axis): axis into which the detector is potted
         """
 
         if ax is None:
@@ -591,41 +621,41 @@ class DataFile(object):
         with hdf.File(filePath,'w') as f:
     
             # Create correct header info
-            f.attrs['NeXus_Version'] = np.string_('4.4.0')
-            f.attrs['file_name'] = np.string_(filePath)
+            f.attrs['NeXus_Version'] = np.bytes_('4.4.0')
+            f.attrs['file_name'] = np.bytes_(filePath)
             
             
             cT = datetime.datetime.now()
             
-            f.attrs['file_time'] = np.string_('{}-{}-{} {}:{}:{}'.format(cT.year,cT.month,cT.day,cT.hour,cT.minute,cT.second))
-            f.attrs['instrument'] = np.string_('DMC')
-            f.attrs['owner'] = np.string_('Lukas Keller <lukas.keller@psi.ch>')
+            f.attrs['file_time'] = np.bytes_('{}-{}-{} {}:{}:{}'.format(cT.year,cT.month,cT.day,cT.hour,cT.minute,cT.second))
+            f.attrs['instrument'] = np.bytes_('DMC')
+            f.attrs['owner'] = np.bytes_('Lukas Keller <lukas.keller@psi.ch>')
 
             entry = f.create_group('entry')
-            entry.attrs['NX_class'] = np.string_('NXentry')
-            entry.attrs['default'] = np.string_('data')
+            entry.attrs['NX_class'] = np.bytes_('NXentry')
+            entry.attrs['default'] = np.bytes_('data')
 
             # Generate file structure
             DMC = entry.create_group('DMC')
-            DMC.attrs['NX_class'] = np.string_('NXinstrument')
+            DMC.attrs['NX_class'] = np.bytes_('NXinstrument')
             
             SINQ = DMC.create_group('SINQ')
-            SINQ.attrs['NX_class'] = np.string_('NXsource')
-            SINQ.attrs['name'] = np.string_('SINQ')
-            SINQ.attrs['type'] = np.string_('Continuous flux spallation source')
+            SINQ.attrs['NX_class'] = np.bytes_('NXsource')
+            SINQ.attrs['name'] = np.bytes_('SINQ')
+            SINQ.attrs['type'] = np.bytes_('Continuous flux spallation source')
             
             detector = DMC.create_group('detector')
-            detector.attrs['NX_class'] = np.string_('NXdetector')
+            detector.attrs['NX_class'] = np.bytes_('NXdetector')
 
             if self.fileType.lower() != 'singlecrystal':
                 position = detector.create_dataset('detector_position',data=np.array(self.twoThetaPosition))
             else:
                 position = detector.create_dataset('detector_position',data=np.full(len(self),self.twoThetaPosition))
             
-            position.attrs['units'] = np.string_('degree')
+            position.attrs['units'] = np.bytes_('degree')
 
             summedCounts = detector.create_dataset('summed_counts',data=self.counts.sum(axis=0))
-            summedCounts.attrs['units'] = np.string_('counts')
+            summedCounts.attrs['units'] = np.bytes_('counts')
             
             
             # Generate structure of file
@@ -633,38 +663,39 @@ class DataFile(object):
             
             
             mono = DMC.create_group('monochromator')
-            mono.attrs['NX_class'] = np.string_('NXmonochromator')
-            mono.attrs['type'] = np.string_('Pyrolytic Graphite')
+            mono.attrs['NX_class'] = np.bytes_('NXmonochromator')
+            mono.attrs['type'] = np.bytes_('Pyrolytic Graphite')
             
             wavelength = mono.create_dataset('wavelength',data=np.array([self.wavelength]))
             wavelength.attrs['units'] = 'A'
             
             # data
             data = entry.create_group('data')
-            data.attrs['NX_class'] = np.string_('NXdata')
-            data.attrs['signal'] = np.string_('data')
+            data.attrs['NX_class'] = np.bytes_('NXdata')
+            data.attrs['signal'] = np.bytes_('data')
             
             Monitor = entry.create_group('monitor')
-            Monitor.attrs['NX_class'] = np.string_('NXmonitor')
+            Monitor.attrs['NX_class'] = np.bytes_('NXmonitor')
             
             
             user = entry.create_group('user')
-            user.attrs['NX_class'] = np.string_('NXuser')
+            user.attrs['NX_class'] = np.bytes_('NXuser')
             
             
             for key,value in HDFTranslation.items():
+                if value is None: continue
                 if key in ['counts','summedCounts','wavelength','detector_position','twoThetaPosition']: continue
                 if 'sample' in value: continue
                 selfValue = HDFTypes[key](getattr(self,key))
                 
                 newEntry = f.create_dataset(value,data=selfValue)
                 if key in HDFUnits:
-                    newEntry.attrs['units'] = np.string_(HDFUnits[key])
+                    newEntry.attrs['units'] = np.bytes_(HDFUnits[key])
 
                     
             
             sample = entry.create_group('sample')
-            sample.attrs['NX_class'] = np.string_('NXsample')
+            sample.attrs['NX_class'] = np.bytes_('NXsample')
             
             a3 = sample.create_dataset('rotation_angle',data=self.A3)
             a3.attrs['units'] = 'degree'
@@ -675,22 +706,22 @@ class DataFile(object):
             
             # data
             data = entry['data']
-            data.attrs['NX_class'] = np.string_('NXdata')
-            data.attrs['signal'] = np.string_('data')
+            data.attrs['NX_class'] = np.bytes_('NXdata')
+            data.attrs['signal'] = np.bytes_('data')
             
             if self.fileType.lower() != 'singlecrystal':
                 Data = data.create_dataset('data',data=self.counts[0],compression=compression)
             else:
                 Data = data.create_dataset('data',data=self.counts,compression=compression)
-            Data.attrs['units'] = np.string_('A')
+            Data.attrs['units'] = np.bytes_('A')
             
             # Create link to data in the right place
             data = detector['data'] = Data
             data.attrs['signal'] = np.int32(1)
-            data.attrs['target'] = np.string_('/entry/DMC/detector/data')
+            data.attrs['target'] = np.bytes_('/entry/DMC/detector/data')
 
             
-            entry['monitor/monitor'].attrs['units'] = np.string_('counts')
+            #entry['monitor/monitor'].attrs['units'] = np.bytes_('counts')
 
 
     def __eq__(self,other):
@@ -754,7 +785,10 @@ class DataFile(object):
                 if self.backgroundType == 'powder':
                     bg = np.repeat(np.array(f.get(HDFCountsBG))[np.newaxis],repeats=self.countShape[0],axis=0)
                 else:
-                    bg = np.array(f.get(HDFCountsBG)).reshape(self.countShape)
+                    if self.fileType == 'powder':
+                        bg = np.array(f.get(HDFCountsBG)).sum(axis=(0,1)).reshape(self.countShape)
+                    else:
+                        bg = np.array(f.get(HDFCountsBG)).reshape(self.countShape)
                 return bg
         else:
             return self._background.reshape(self.countShape)
@@ -833,9 +867,32 @@ class SingleCrystalDataFile(DataFile):
         self.fileType = 'SingleCrystal'
         self.countShape = (self.countShape[0]*self.countShape[1],128,1152)
 
+    def calcualteHKLToA3A4Z(self,H,K,L,Print=True,A4Sign=-1):
+        Qx,Qy,Qz = self.sample.calculateHKLToQxQyQz(H,K,L)
+        if Print:
+            A3, A4, z = converterToA3A4Z(Qx,Qy,Qz,Ki=self.Ki,Kf=self.Ki,A4Sign=A4Sign,radius=self.radius)
+            print(f'Calculated angles for ({H},{K},{L}): \nA3: {np.round(A3,3)} \nA4: {np.round(A4,3)} \nz: {np.round(z,5)}\n')
+            print('Disclaimer: You might want to use a peak 180 or 360 deg away.\n')
+            if A3 < -180:
+                print(f'Alternative A3: {np.round(A3+180,3)} or {np.round(A3+360,3)}')
+            if -180 < A3 < 0:
+                print(f'Alternative A3: {np.round(A3+180,3)}')
+            if 0 < A3 < 180:
+                print(f'Alternative A3: {np.round(A3+180,3)} or {np.round(A3-180,3)}')
+        else:
+            return converterToA3A4Z(Qx,Qy,Qz,Ki=self.Ki,Kf=self.Ki,A4Sign=A4Sign,radius=self.radius)
+
+    
+
 class PowderDataFile(DataFile):
     def __init__(self,fileType,*args,**kwargs):
         super(PowderDataFile,self).__init__(fileType,*args,**kwargs)
         self.fileType = 'Powder'
+
+        if 'forcePowder' in kwargs:
+            if kwargs['forcePowder']:
+                self._counts = np.sum(self.counts,axis=(0,1))
+                self.countShape = (1,128,1152)
+                self.monitor = np.array([np.sum(self.monitor)])
         self.counts.shape = (1,128,1152)
 

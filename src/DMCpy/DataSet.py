@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 import h5py as hdf
 import numpy as np
 import pickle as pickle
@@ -8,11 +9,12 @@ import os, copy
 import json, os, time
 from DMCpy import DataFile, _tools, Viewer3D, RLUAxes, TasUBlibDEG
 from DMCpy.FileStructure import shallowRead, HDFCountsBG, HDFTranslation
+from DMCpy._tools import gauss, gauss_fit
 import warnings
 import DMCpy
 
 class DataSet(object):
-    def __init__(self, dataFiles=None,unitCell=None,**kwargs):
+    def __init__(self, dataFiles=None,unitCell=None,forcePowder=False,**kwargs):
         """DataSet object to hold a series of DataFile objects
         Kwargs:
             - dataFiles (list): List of data files to be used in reduction (default None)
@@ -27,7 +29,7 @@ class DataSet(object):
             if isinstance(dataFiles,(str,DataFile.DataFile)): # If either string or DataFile instance wrap in a list
                 dataFiles = [dataFiles]
             try:
-                self.dataFiles = [DataFile.loadDataFile(dF,unitCell=unitCell) if isinstance(dF,(str)) else dF for dF in dataFiles]
+                self.dataFiles = [DataFile.loadDataFile(dF,unitCell=unitCell,forcePowder=forcePowder,**kwargs) if isinstance(dF,(str)) else dF for dF in dataFiles]
             except TypeError:
                 raise AttributeError('Provided dataFiles attribute is not iterable, filepath, or of type DataFile. Got {}'.format(dataFiles))
             
@@ -81,8 +83,6 @@ class DataSet(object):
         except IndexError:
             raise IndexError('Provided index {} is out of bounds for DataSet with length {}.'.format(index,len(self)))
 
-    def __len__(self):
-        return len(self.dataFiles)
     
     def __iter__(self):
         self._index=0
@@ -99,6 +99,8 @@ class DataSet(object):
         return self.__next__()
 
     def append(self,item):
+        """Append data file to data set."""
+
         try:
             if isinstance(item,(str,DataFile.DataFile)): # A file path or DataFile has been provided
                 item = [item]
@@ -111,6 +113,7 @@ class DataSet(object):
         self._getData()
 
     def __delitem__(self,index):
+        """Delete data file by index."""
         if index < len(self.dataFiles):
             del self.dataFiles[index]
         else:
@@ -152,9 +155,7 @@ class DataSet(object):
             - correctedTwoTheta (bool): If true, use corrected two theta, otherwise sum vertically on detector (default True)
         Returns:
             - twoTheta
-            
             - Normalized Intensity
-            
             - Normalized Intensity Error
             - Total Monitor
         """
@@ -197,10 +198,37 @@ class DataSet(object):
         
         #inserted, _  = np.histogram(twoTheta[np.logical_not(self.mask)],bins=twoThetaBins)
         
-        normalizedIntensity = np.divide(summedRawIntensity,summedMonitor)
-        normalizedIntensityError =  np.sqrt(summedRawIntensity)/summedMonitor
+        ## Check the population of intensity. Empty bins can be in three places: start edge, end edge, and in the middle.
+        # The two former is to be corrected and the last throw a warning
+        zeros = summedMonitor == 0
+        if np.sum(zeros) != 0:
+            diff = np.abs(np.diff(zeros))!=0
+            diffIdx = np.arange(len(diff))[diff]
+            
 
-        return twoThetaBins, normalizedIntensity, normalizedIntensityError,summedMonitor
+            emptyEndBins = zeros[diffIdx[-1]+1:]
+            emptyStartBins = zeros[:diffIdx[0]+1]
+            
+            if np.all(emptyEndBins):
+                emptyEndBins = -np.sum(emptyEndBins)-1
+            else:
+                emptyEndBins = -1
+            
+            if np.all(emptyStartBins):
+                emptyStartBins = np.sum(emptyStartBins)
+            else:
+                emptyStartBins = 0
+
+            if not np.sum(zeros) == emptyStartBins-emptyEndBins-1:
+                warnings.warn('There are empty bins in the middle of the data! Please overlap these with additional detector settings or prepare to deal with 0 values.')
+        else:
+            emptyStartBins = 0
+            emptyEndBins = -1
+
+        normalizedIntensity = np.divide(summedRawIntensity[emptyStartBins:emptyEndBins],summedMonitor[emptyStartBins:emptyEndBins])
+        normalizedIntensityError =  np.sqrt(summedRawIntensity[emptyStartBins:emptyEndBins])/summedMonitor[emptyStartBins:emptyEndBins]
+
+        return twoThetaBins[emptyStartBins:emptyEndBins], normalizedIntensity, normalizedIntensityError,summedMonitor[emptyStartBins:emptyEndBins]
     
 
     @_tools.KwargChecker(function=plt.errorbar,include=_tools.MPLKwargs)
@@ -215,9 +243,7 @@ class DataSet(object):
         Returns:
             - ax: Matplotlib axis into which data was plotted
             - twoThetaBins
-            
             - normalizedIntensity
-            
             - normalizedIntensityError
             - summedMonitor
         """
@@ -253,294 +279,14 @@ class DataSet(object):
 
         return ax,twoThetaBins, normalizedIntensity, normalizedIntensityError,summedMonitor
 
-    # def plotInteractive(self,ax=None,masking=True,**kwargs):
-    #     """Generate an interactive plot of data.
-    #     Kwargs:
-    #         - ax (axis): Matplotlib axis into which the plot is to be performed (default None -> new)
-    #         - masking (bool): If true, the current mask in self.mask is applied (default True)
-    #         - Kwargs: Passed on to errorbar or imshow depending on data dimensionality
-    #     Returns:
-    #         - ax: Interactive matplotlib axis
-    #     """
-    #     if ax is None:
-    #         fig,ax = plt.subplots()
-    #     else:
-    #         fig = ax.get_figure()
-        
-    #     twoTheta = self.twoTheta
-
-    #     if self.type.lower() in ['singlecrystal','powder']:# TODO: Change
-    #         shape = self.countShape
-            
-    #         intensityMatrix = np.divide(self.counts,self.normalization*self.monitor[:,:,np.newaxis,np.newaxis]).reshape(-1,shape[2],shape[3])
-    #         mask = self.mask.reshape(-1,shape[2],shape[3])
-    #         ax.titles = np.concatenate([[df.fileName]*len(df.A3) for df in self],axis=0)
-    #     else:
-    #         # Find intensity
-    #         intensityMatrix = np.divide(self.counts,self.normalization*self.monitor[:,np.newaxis,np.newaxis])
-    #         mask = self.mask
-            
-
-    #     if masking is True: # If masking, apply self.mask
-    #         intensityMatrix[mask] = np.nan
-
-    #     # Find plotting limits (For 2D pixel limits found later)
-    #     thetaLimits = [f(twoTheta) for f in [np.min,np.max]]
-    #     intLimits = [f(intensityMatrix) for f in [np.nanmin,np.nanmax]]
-
-    #     # Copy relevant data to the axis
-    #     ax.intensityMatrix = intensityMatrix
-    #     ax.intLimits = intLimits
-    #     ax.twoTheta = twoTheta
-    #     ax.twoThetaLimits = thetaLimits
-        
-
-    #     if not hasattr(kwargs,'fmt'):
-    #         kwargs['fmt']='-'
-
-    #     if self.type.upper() == 'OLD DATA': # Data is 1D, plot using errorbar
-    #         ax.titles = [df.fileName for df in self]
-    #         # calculate errorbars
-    #         if 'colorbar' in kwargs: # Cannot be used for 1D plotting....
-    #             del kwargs['colorbar']
-    #         ax.errorbarMatrix = np.divide(np.sqrt(self.counts),self.normalization*self.monitor[:,np.newaxis,np.newaxis])
-    #         def plotSpectrum(ax,index=0,kwargs=kwargs):
-    #             if kwargs is None:
-    #                 kwargs = {}
-    #             if hasattr(ax,'_errorbar'): # am errorbar has already been plotted, delete ot
-    #                 ax._errorbar.remove()
-    #                 del ax._errorbar
-                
-    #             if hasattr(ax,'color'): # use the color from previous plot
-    #                 kwargs['color']=ax.color
-                
-    #             if hasattr(ax,'fmt'):
-    #                 kwargs['fmt']=ax.fmt
-
-    #             # Plot data
-    #             ax._errorbar = ax.errorbar(ax.twoTheta[index],ax.intensityMatrix[index],yerr=ax.errorbarMatrix[index].flatten(),**kwargs)
-    #             ax.fmt = kwargs['fmt']
-    #             ax.index = index # Update index and color
-    #             ax.color = ax._errorbar.lines[0].get_color()
-    #             # Set plotting limits and title
-    #             ax.set_xlim(*ax.twoThetaLimits)
-    #             ax.set_ylim(*ax.intLimits)
-    #             ax.set_title(ax.titles[index])
-    #             plt.draw()
-
-    #             ax.set_ylabel('Inensity [arb]')
-            
-    #     elif self.type.upper() == 'POWDER':
-    #         ax.titles = [df.fileName for df in self]
-    #         # Find limits for y direction
-            
-    #         ax.twoTheta = np.array([df.twoTheta for df in self])
-    #         ax.idxSpans = np.cumsum([len(df.A3) for df in self]) # limits of indices corresponding to data file limits
-    #         ax.IDX = -1 # index of current data file
-    #         ax.twoThetaLimits = [f(ax.twoTheta) for f in [np.nanmin,np.nanmax]]
-    #         ax.pixelLimits = [-0.1,0.1]
-
-    #         def plotSpectrum(ax,index=0,kwargs=kwargs):
-    #             # find color bar limits
-    #             vmin,vmax = ax.intLimits
-
-    #             newIDX = np.sum(index>=ax.idxSpans)
-    #             if newIDX != ax.IDX:
-    #                 ax.IDX = newIDX
-    #                 if hasattr(ax,'_pcolormesh'):
-    #                     ax.cla()
-    #                 ax._pcolormesh = ax.pcolormesh(self.twoTheta[ax.IDX],self.pixelPosition[ax.IDX,2],ax.intensityMatrix[index],shading='auto',vmin=vmin,vmax=vmax)
-                
-    #             elif hasattr(ax,'_pcolormesh'):
-    #                 ax._pcolormesh.set_array(ax.intensityMatrix[index])
-    #             else:
-    #                 ax._pcolormesh = ax.pcolormesh(self.twoTheta[ax.IDX],self.pixelPosition[ax.IDX,2],ax.intensityMatrix[index],shading='auto',vmin=vmin,vmax=vmax)
-
-    #             ax.index = index
-    #             if 'colorbar' in kwargs: # If colorbar attribute is given, use it
-    #                 if kwargs['colorbar']: 
-    #                     if not hasattr(ax,'_colorbar'): # If no colorbar is present, create one
-    #                         ax._colorbar = fig.colorbar(ax._pcolormesh,ax=ax)
-    #             # Set limits
-    #             ax.set_xlim(*ax.twoThetaLimits)
-    #             ax.set_ylim(*ax.pixelLimits)
-    #             ax.set_title(ax.titles[index])
-    #             ax.set_aspect('auto')
-                
-    #             plt.draw()
-                
-    #             ax.set_ylabel('Intensity [arb]')
-
-    #     elif self.type.lower() == 'singlecrystal':
-            
-            
-    #         ax.A3 = np.concatenate([df.A3 for df in self],axis=0)
-    #         ax.twoTheta = np.array([df.twoTheta for df in self])
-    #         ax.idxSpans = np.cumsum([len(df.A3) for df in self]) # limits of indices corresponding to data file limits
-    #         ax.IDX = -1 # index of current data file
-    #         ax.twoThetaLimits = [f(ax.twoTheta) for f in [np.nanmin,np.nanmax]]
-    #         ax.pixelLimits = [-0.1,0.1]
-
-    #         def plotSpectrum(ax,index=0,kwargs=kwargs):
-    #             # find color bar limits
-    #             vmin,vmax = ax.intLimits
-
-    #             newIDX = np.sum(index>=ax.idxSpans)
-    #             if newIDX != ax.IDX:
-    #                 ax.IDX = newIDX
-    #                 if hasattr(ax,'_pcolormesh'):
-    #                     ax.cla()
-    #                 ax._pcolormesh = ax.pcolormesh(self.twoTheta[ax.IDX],self.pixelPosition[ax.IDX,2],ax.intensityMatrix[index],shading='auto',vmin=vmin,vmax=vmax)
-                
-    #             elif hasattr(ax,'_pcolormesh'):
-    #                 ax._pcolormesh.set_array(ax.intensityMatrix[index])
-    #             else:
-    #                 ax._pcolormesh = ax.pcolormesh(self.twoTheta[ax.IDX],self.pixelPosition[ax.IDX,2],ax.intensityMatrix[index],shading='auto',vmin=vmin,vmax=vmax)
-
-                
-    #             ax.index = index
-    #             if 'colorbar' in kwargs: # If colorbar attribute is given, use it
-    #                 if kwargs['colorbar']: 
-    #                     if not hasattr(ax,'_colorbar'): # If no colorbar is present, create one
-    #                         ax._colorbar = fig.colorbar(ax._imshow,ax=ax)
-    #             # Set limits
-    #             ax.set_xlim(*ax.twoThetaLimits)
-    #             ax.set_ylim(*ax.pixelLimits)
-    #             #print(index)
-    #             ax.set_title(ax.titles[index]+' - A3: {:.2f} [deg]'.format(ax.A3[index]))
-    #             ax.set_aspect('auto')
-                
-                
-    #             plt.draw()
-
-            
-    #         ax.set_ylabel(r'Pixel z position [m]')
-
-    #     # For all cases, x axis is two theta in degrees
-    #     ax.set_xlabel(r'2$\theta$ [deg]')
-    #     # Add function as method
-    #     ax.plotSpectrum = lambda index,**kwargs: plotSpectrum(ax,index,**kwargs)
-        
-    #     # Plot first data point
-    #     ax.plotSpectrum(0)
-
-    #     ##### Interactivity #####
-
-    #     def increaseAxis(self,step=1): # Call function to increase index
-    #         index = self.index
-    #         index+=step
-    #         if index>=len(self.intensityMatrix):
-    #             index = len(self.intensityMatrix)-1
-    #         self.plotSpectrum(index)
-            
-    #     def decreaseAxis(self,step=1): # Call function to decrease index
-    #         index = self.index
-    #         index-=step
-    #         if index<=-1:
-    #             index = 0
-    #         self.plotSpectrum(index)
-
-    #     # Connect functions to key presses
-    #     def onKeyPress(self,event): # pragma: no cover
-    #         if event.key in ['+','up']:
-    #             increaseAxis(self)
-    #         elif event.key in ['-','down']:
-    #             decreaseAxis(self)
-    #         elif event.key in ['home']:
-    #             index = 0
-    #             self.plotSpectrum(index)
-    #         elif event.key in ['end']:
-    #             index = len(self.intensityMatrix)-1
-    #             self.plotSpectrum(index)
-    #         elif event.key in ['pageup']: # Pressing page up or page down performs steps of 10
-    #             increaseAxis(self,step=10)
-    #         elif event.key in ['pagedown']:
-    #             decreaseAxis(self,step=10)
-
-    #     # Call function for scrolling with mouse wheel
-    #     def onScroll(self,event): # pragma: no cover
-    #         if(event.button=='up'):
-    #             increaseAxis(self)
-    #         elif event.button=='down':
-    #             decreaseAxis(self)
-    #     # Connect function calls to slots
-    #     fig.canvas.mpl_connect('key_press_event',lambda event: onKeyPress(ax,event) )
-    #     fig.canvas.mpl_connect('scroll_event',lambda event: onScroll(ax,event) )
-        
-    #     return ax
-
-
-    # def plotOverview(self,**kwargs):
-    #     """Quick plotting of data set with interactive plotter and summed intensity.
-    #     Kwargs:
-    #         - masking (bool): If true, the current mask in self.mask is applied (default True)
-    #         - kwargs (dict): Kwargs to be used for interactive or plotTwoTheta plot
-    #     returns:
-    #         - Ax (list): List of two axis, first containing the interactive plot, second summed two theta
-    #     Kwargs for plotInteractiveKwargs:
-        
-    #         - masking (bool): Use generated mask for dataset (default True)
-    #     Kwargs for plotTwoThetaKwargs:
-    #         - twoThetaBins (array): Actual bins used for binning (default [min(twoTheta)-dTheta/2,max(twoTheta)+dTheta/2] in steps of dTheta=0.1 Deg)
-            
-    #         - applyCalibration (bool): Use normalization files (default True)
-            
-    #         - correctedTwoTheta (bool): Use corrected two theta for 2D data (default true)
-        
-    #     """
-
-    #     fig,Ax = plt.subplots(2,1,figsize=(11,9),sharex=True)
-
-    #     Ax = Ax.flatten()
-
-
-    #     if not 'fmt' in kwargs:
-    #         kwargs['fmt']='_'
-
-    #     if not 'masking' in kwargs:
-    #         kwargs['masking']= True
-
-    #     if not 'twoThetaBins' in kwargs:
-    #         kwargs['twoThetaBins']= None
-
-    #     if not 'applyCalibration' in kwargs:
-    #         kwargs['applyCalibration']= True
-
-
-    #     if not 'correctedTwoTheta' in kwargs:
-    #         kwargs['correctedTwoTheta']= True
-
-    #     if not 'colorbar' in kwargs:
-    #         kwargs['colorbar']= False
-
-    #     plotInteractiveKwargs = {}
-    #     for key in ['masking','fmt','colorbar']:
-    #         plotInteractiveKwargs[key] = kwargs[key]
-        
-    #     plotTwoThetaKwargs = {}
-    #     for key in ['twoThetaBins','fmt','correctedTwoTheta','applyCalibration']:
-    #         plotTwoThetaKwargs[key] = kwargs[key]
-
-    #     ax2,*_= self.plotTwoTheta(ax=Ax[1],**plotTwoThetaKwargs)
-    #     ax = self.plotInteractive(ax = Ax[0],**plotInteractiveKwargs)
-
-    #     ax.set_xlabel('')
-    #     ax2.set_title('Integrated Intensity')
-
-    #     fig.tight_layout()
-    #     return Ax
-
     def Viewer3D(self,dqx,dqy,dqz,rlu=True,axis=2, raw=False,  log=False, grid = True, outputFunction=print, 
-                 cmap='viridis',smart=False, steps=None, multiplicationFactor=1):
+                 cmap='viridis', steps=None, multiplicationFactor=1):
 
         """Generate a 3D view of all data files in the DatSet.
         
         Args:
-        
             - dqx (float): Bin size along first axis in 1/AA
-        
             - dqy (float): Bin size along second axis in 1/AA
-        
             - dqz (float): Bin size along third axis in 1/AA
         Kwargs:
             - rlu (bool): Plot using reciprocal lattice units (default False)
@@ -551,9 +297,7 @@ class DataSet(object):
             - outputFunction (function): Function called when clicking on the figure (default print)
             - cmap (str): Name of color map used for plot (default viridis)
             - multiplicationFactor (float): Multiply intensities with this factor (default 1)
-        
         """
-
         if rlu:
             
             QxQySample = copy.deepcopy(self.sample[0])
@@ -587,18 +331,32 @@ class DataSet(object):
 
             axes = np.asarray(axes,dtype=object)[[2,1,0]]#[rluAxesQyQz,rluAxesQxQz,rluAxesQxQy]
 
-
         else:
             axes = None
 
-        Data,bins,_ = self.binData3D(dqx,dqy,dqz,rlu=rlu,raw=raw,smart=smart,steps=steps)
+        Data,bins,_ = self.binData3D(dqx,dqy,dqz,rlu=rlu,raw=raw,steps=steps)
 
         Data*=multiplicationFactor
 
         return Viewer3D.Viewer3D(Data,bins,axis=axis, ax=axes, grid=grid, log=log, outputFunction=outputFunction, cmap=cmap)
     
-    def binData3D(self,dqx,dqy,dqz,rlu=True,raw=False,smart=False,steps=10):
+    def binData3D(self,dqx,dqy,dqz,rlu=True,raw=False,steps=10):
+        """
+        Bin scattering data in equi-sized bins.
 
+        Args:
+            - dqx (float): bin size along x in 1/AA
+            - dqy (float): bin size along y in 1/AA
+            - dqz (float): bin size along z in 1/AA
+        Kwargs:
+            - rlu (bool): flag to choose if data is rotated into rlu or kept in the instrument coordinate system (default True)
+            - raw (bool): if True, keep scattering numbers un-normalized (default false)
+            - steps (int): number of simultaneously treated scan steps (default 10)
+        Returns:
+            - Intensities (float): Scattering intensity
+            - bins (float): bin edges in 3D
+            - Errors (float): Errors corresponding ot the intensities
+        """
         maximas = []
         minimas = []
         for df in self:
@@ -671,7 +429,7 @@ class DataSet(object):
         raise RuntimeError('This code is not meant to be run but rather is to be overwritten by decorator. Something is wrong!! Should run {}'.format(RLUAxes.createRLUAxes))
 
         
-    def plotCut1D(self,P1,P2,rlu=True,stepSize=0.01,width=0.05,widthZ=0.05,raw=False,optimize=True,ax=None,fmt='.',**kwargs):
+    def plotCut1D(self,P1,P2,rlu=True,stepSize=0.01,width=0.05,widthZ=0.05,raw=False,optimize=True,ax=None,steps=None,**kwargs):
         """Cut and plot data from P1 to P2 in steps of stepSize [1/AA] width a cylindrical width [1/AA]
         Args:
             - P1 (list): Start position for cut in either (Qx,Qy,Qz) or (H,K,L)
@@ -686,10 +444,9 @@ class DataSet(object):
             - kwargs: All other kwargs are provided to the errorbar plot of the axis
         Returns:
             - Pos,Int,Ax
-            
         """
 
-        hkl,I,err = self.cut1D(P1=P1,P2=P2,rlu=rlu,stepSize=stepSize,width=width,widthZ=widthZ,raw=raw,optimize=optimize)
+        hkl,I,err = self.cut1D(P1=P1,P2=P2,rlu=rlu,stepSize=stepSize,width=width,widthZ=widthZ,raw=raw,optimize=optimize,steps=steps)
         if ax is None:
             ax  = generate1DAxis(P1,P2,rlu=rlu)
 
@@ -697,12 +454,16 @@ class DataSet(object):
             X = ax.calculatePositionInv(*hkl)
         else:
             X = np.linalg.norm(*hkl,axis=1)
+
+        if not 'fmt' in kwargs:
+            kwargs['fmt'] = 'o'
+            
         ax.errorbar(X,I,yerr=err,**kwargs)
 
         ax.get_figure().tight_layout()
         return hkl,I,err,ax
 
-    def cut1D(self,P1,P2,rlu=True,stepSize=0.01,width=0.05,widthZ=0.05,raw=False,optimize=True):
+    def cut1D(self,P1,P2,rlu=True,stepSize=0.01,width=0.05,widthZ=0.05,raw=False,optimize=True,steps=None):
         """Cut data from P1 to P2 in steps of stepSize [1/AA] width a cylindrical width [1/AA]
         Args:
             - P1 (list): Start position for cut in either (Qx,Qy,Qz) or (H,K,L)
@@ -714,7 +475,7 @@ class DataSet(object):
             - raw (bool): If True, do not normalize data (default False)
             - optimize (bool): If True, perform optimized cutting (default True)
         Returns:
-            - Pos,Int....
+            - Pos,Int, Errors
             
         """
         intensities = None
@@ -740,123 +501,100 @@ class DataSet(object):
             
             intensity = []
             pos = []
-            
-            
-            if not raw:
-                data = df.intensity
-            else:
-                data = df.counts
-            if optimize:
-               
-                optimizationStepInPlane = 0.05
-                optimizationStepInPlane = np.min([optimizationStepInPlane,width*0.6])
+            if steps is None:
+                steps = len(df)
+            for idx in _tools.arange(0,len(df),steps):
+                print(df.fileName,'from',idx[0],'to',idx[-1])
+                if not raw:
+                    data = df.intensitySliced(slice(idx[0],idx[1]))
+                else:
+                    data = df.countsSliced(slice(idx[0],idx[1]))
+                if optimize:
                 
-                ## Define boundig box
-                direction = QStop-QStart
-                directionLength=np.linalg.norm(direction)
-                direction*=1.0/directionLength
-                orthogonal = np.cross(direction,np.array([0,0,1]))
-                
-                # Factor between actual cut and width used for cutoff
-                expansionFactior = 1.25
-                effectiveWidth = expansionFactior*width
-                    
-                if not np.isclose(np.abs(np.dot(direction,[0,0,1])),1.0): # If cut is not along z
-                    # Points for bounding box
+                    optimizationStepInPlane = 0.05
+                    optimizationStepInPlane = np.min([optimizationStepInPlane,width*0.6])
+
+                    ## Define boundig box
+                    direction = QStop-QStart
+                    directionLength=np.linalg.norm(direction)
+                    direction*=1.0/directionLength
+                    orthogonal = np.cross(direction,np.array([0,0,1]))
+                    orthogonalVertical = np.cross(direction,orthogonal)
+
+
+                    # Factor between actual cut and width used for cutoff
+                    expansionFactor = 1.15
+                    effectiveWidth = expansionFactor*width
+                        
                     startEdge = QStart.reshape(3,1)+np.arange(-effectiveWidth*0.5,effectiveWidth*0.51,optimizationStepInPlane).reshape(1,-1)*orthogonal.reshape(3,1)-stepSize*direction.reshape(3,1)
                     endEdge = QStop.reshape(3,1)+np.arange(-effectiveWidth*0.5,effectiveWidth*0.51,optimizationStepInPlane).reshape(1,-1)*orthogonal.reshape(3,1)+stepSize*direction.reshape(3,1)
                     rightEdge = QStart.reshape(3,1)+0.5*effectiveWidth*orthogonal.reshape(3,1)+np.arange(-stepSize,directionLength+stepSize,optimizationStepInPlane)*direction.reshape(3,1)
                     leftEdge =  QStart.reshape(3,1)-0.5*effectiveWidth*orthogonal.reshape(3,1)+np.arange(-stepSize,directionLength+stepSize,optimizationStepInPlane)*direction.reshape(3,1)
-                    
-                    checkPositions = np.concatenate([startEdge,endEdge,rightEdge,leftEdge],axis=1)
-                
-                else: # if cut is along z
-                    orthogonalX = np.array([1,0,0])
-                    orthogonalY = np.array([0,1,0])
-                    startEdge = np.mean([QStart,QStop],axis=0).reshape(3,1)+np.arange(-effectiveWidth*0.5,effectiveWidth*0.51,optimizationStepInPlane).reshape(1,-1)*orthogonalX.reshape(3,1)-effectiveWidth*orthogonalY.reshape(3,1)
-                    endEdge = np.mean([QStart,QStop],axis=0).reshape(3,1)+np.arange(-effectiveWidth*0.5,effectiveWidth*0.51,optimizationStepInPlane).reshape(1,-1)*orthogonalX.reshape(3,1)+effectiveWidth*orthogonalY.reshape(3,1)
-                    rightEdge = np.mean([QStart,QStop],axis=0).reshape(3,1)+np.arange(-effectiveWidth*0.5,effectiveWidth*0.51,optimizationStepInPlane).reshape(1,-1)*orthogonalY.reshape(3,1)-effectiveWidth*orthogonalX.reshape(3,1)
-                    leftEdge =  np.mean([QStart,QStop],axis=0).reshape(3,1)+np.arange(-effectiveWidth*0.5,effectiveWidth*0.51,optimizationStepInPlane).reshape(1,-1)*orthogonalY.reshape(3,1)+effectiveWidth*orthogonalX.reshape(3,1)
-                    
-                    checkPositions = np.concatenate([startEdge,endEdge,rightEdge,leftEdge],axis=1)
-                #print(checkPositions)
-                # Calcualte the corresponding A3 and A4 positons
-                E = np.power(df.ki[1,0][0]/0.694692,2.0)
-                A3,A4 = np.array([TasUBlibDEG.converterToA3A4(*pos,E,E,A4Sign=-1) for pos in checkPositions.T]).T
-            
-                # remove nan-values
-                A4NonNaN = np.logical_not(np.isnan(A4))
-                A3 = A3[A4NonNaN]
-                A4 = A4[A4NonNaN]
 
-                
-                A3Min,A3Max = [f(A3) for f in [np.nanmin,np.nanmax]]
-                A4Min,A4Max = [f(A4) for f in [np.nanmin,np.nanmax]]
-                
-                
-                # Find and sort ascending the indices        
-                twoThetaIdx = np.sort(np.array([np.argmin(np.abs(df.twoTheta[0]-tt)) for tt in [A4Min,A4Max]]))
-                
-                A3Idx = np.sort(np.array([np.argmin(np.abs(df.A3-a3)) for a3 in [A3Min,A3Max]]))
-                
-                if not np.isclose(np.abs(np.dot(direction,[0,0,1])),1.0):
-                    maxQz = np.max([QStart[2],QStop[2]])+widthZ*expansionFactior
-                    minQz = np.min([QStart[2],QStop[2]])-widthZ*expansionFactior
-                    qzIdx = np.array(np.sort(np.array([np.argmin(np.abs(w-df.q[None][2,0,:,0])) for w in [minQz,maxQz]])))
+                    voff = (effectiveWidth*0.5*orthogonalVertical).reshape(3,1)
+
+                    checkPositions = np.concatenate([startEdge+voff,endEdge+voff,
+                                                    rightEdge+voff,leftEdge+voff,
+                                                    startEdge-voff,endEdge-voff,
+                                                    rightEdge-voff,leftEdge-voff],axis=1)
+                    # Calculate the corresponding A3, A4, and Z positions
+
+                    A3,A4,Z = np.array([TasUBlibDEG.converterToA3A4Z(*pos,df.Ki,df.Ki,A4Sign=-1,radius=df.radius) for pos in checkPositions.T]).T
+
+                    # remove nan-values
+                    A4NonNaN = np.logical_not(np.isnan(A4))
+                    A3 = A3[A4NonNaN]
+                    A4 = A4[A4NonNaN]
+                    Z = Z[A4NonNaN]
+                    
+
+                    A3Min,A3Max = [f(A3) for f in [np.nanmin,np.nanmax]]
+                    A4Min,A4Max = [f(A4) for f in [np.nanmin,np.nanmax]]
+                    ZMin,ZMax = [f(Z) for f in [np.nanmin,np.nanmax]]
+
+                    # Find and sort ascending the indices        
+                    twoThetaInside = np.logical_and(df.twoTheta[0]>A4Min,df.twoTheta[0]<A4Max)
+                    A3Inside = np.logical_and(df.A3[idx[0]:idx[1]]>A3Min,df.A3[idx[0]:idx[1]]<A3Max)
+                    ZInside = np.logical_and(df.verticalPosition>ZMin,df.verticalPosition<ZMax)
+
+
+                    mask = np.zeros_like(data,dtype=bool)
+                    mask[A3Inside,:,:]=True
+                    mask[:,:,twoThetaInside]=True
+                    mask[:,ZInside,:]=True
+
+                    data = data[mask]
+                    relativePosition = df.q[idx[0]:idx[1]][:,mask]-QStart.reshape(3,-1)
+
+                    
                 else:
-                    qzIdx = np.array([0,df.counts.shape[1]])#np.sort(np.array([np.argmin(np.abs(p[2]-df.q[2,0,:,0])) for p in [P1,P2]])))
+                    relativePosition = df.q[idx[0]:idx[1]].reshape(3,-1)-QStart.reshape(3,-1)
                 
-                mask = np.zeros_like(df.counts,dtype=bool)
-                mask[A3Idx[0]:A3Idx[1]+1,
-                        qzIdx[0]:qzIdx[1]+1,
-                        twoThetaIdx[0]:twoThetaIdx[1]+1]=True
+                along = np.einsum('ij,i...->...j',relativePosition,directionVector)
+                    
+                orthogonal = np.linalg.norm(relativePosition-along*directionVector,axis=0)
                 
-                data = data[mask]
-                relativePosition = df.q[None][:,mask]-QStart.reshape(3,-1)
+                orthogonal = np.linalg.norm(relativePosition-along*directionVector,axis=0)
+                test1 = (orthogonal<width*0.5).flatten()
+                test2 = (along[0]>-stepSize).flatten()
+                test3 = (along[0]<np.linalg.norm(stopAlong)+stepSize).flatten()
                 
-            else:
-                # along = np.einsum('ij,i...->...j',relativePosition,directionVector)
-                
-                # orthogonal = np.linalg.norm(relativePosition-along*directionVector,axis=0)
-                
-                # orthogonal = np.linalg.norm(relativePosition-along*directionVector,axis=0)
-                # test1 = (orthogonal<width).flatten()
-                # test2 = (along[0]>-stepSize).flatten()
-                # test3 = (along[0]<np.linalg.norm(stopAlong)+stepSize).flatten()
-                
-                # insideQ = np.all([test1,test2,test3],axis=0)
+                insideQ = np.all([test1,test2,test3],axis=0)
             
-                # intensity = data.flatten()[insideQ]
-                # pos = sign*along.flatten()[insideQ]
-                
-            #else:
-                relativePosition = df.q[None].reshape(3,-1)-QStart.reshape(3,-1)
-            
-            along = np.einsum('ij,i...->...j',relativePosition,directionVector)
-                
-            orthogonal = np.linalg.norm(relativePosition-along*directionVector,axis=0)
-            
-            orthogonal = np.linalg.norm(relativePosition-along*directionVector,axis=0)
-            test1 = (orthogonal<width*0.5).flatten()
-            test2 = (along[0]>-stepSize).flatten()
-            test3 = (along[0]<np.linalg.norm(stopAlong)+stepSize).flatten()
-            
-            insideQ = np.all([test1,test2,test3],axis=0)
-        
-            intensity = data.flatten()[insideQ]
-            pos = sign*along.flatten()[insideQ]
+                intensity = data.flatten()[insideQ]
+                pos = sign*along.flatten()[insideQ]
 
-                
-            weights = [intensity]
-            _intensities,_normCounts = _tools.histogramdd(pos.reshape(-1,1),bins=[bins],weights=weights,returnCounts=True)
-            _monitors = np.full_like(_intensities,df.monitor[0])
-            if intensities is None:
-                intensities,normCounts,monitors = _intensities,_normCounts,_monitors
-            else:
-                intensities+=_intensities
-                normCounts+=_normCounts
-                monitors += _monitors
-        
+                    
+                weights = [intensity]
+                _intensities,_normCounts = _tools.histogramdd(pos.reshape(-1,1),bins=[bins],weights=weights,returnCounts=True)
+                _monitors = np.full_like(_intensities,df.monitor[0])
+                if intensities is None:
+                    intensities,normCounts,monitors = _intensities,_normCounts,_monitors
+                else:
+                    intensities+=_intensities
+                    normCounts+=_normCounts
+                    monitors += _monitors
+            
         I = np.divide(intensities,monitors)
         errors = np.divide(np.sqrt(intensities),monitors)
         I[normCounts==0]=np.nan
@@ -873,9 +611,9 @@ class DataSet(object):
 
         """
         function to store sample object from a df into a binary file.
-        kargs:
+        Kwargs:
             - fileName (str): fileName for UB matrix file. Default is None and sample name form the ds
-            - dataFolder (str): directory for saving UB file. Defualt is None, and in cwd
+            - dataFolder (str): directory for saving UB file. Default is None, and in current working directory
         """
 
         if fileName is None:
@@ -890,14 +628,12 @@ class DataSet(object):
 
 
     def loadSample(self,filePath):
-
         """
         function to load UB from binary file into all dataFiles in a dataSet.
         args: 
             filePath (str): Filepath to UB matrix
             
         """
-
         sampleLoaded = _tools.loadSampleFromDesk(filePath)
         
         for df in self:
@@ -975,8 +711,6 @@ class DataSet(object):
         On the sample object, the peak used for alignment within the scattering plane is
         saved as sample.peakUsedForAlignment as a dictionary with 'HKL' and 'QxQyQz' holding
         suggested HKL point and original QxQyQz position.
-        
-        
         """
         peakPositions = []
         peakWeights = []
@@ -997,8 +731,6 @@ class DataSet(object):
             centerPoints = [b[:-1,:-1,:-1]+0.5*dB for b,dB in zip(bins,[dx,dy,dz])]
             
             positions = np.array([b[possiblePeaks] for b in centerPoints]).T
-            
-            
             
             # 3) assuming worse resolution out of plane
             distanceFunctionLocal = lambda a,b: _tools.distance(a,b,dx=1.0,dy=1.0,dz=0.5)
@@ -1088,8 +820,6 @@ class DataSet(object):
             atol+=0.001
             along1 = np.array([np.logical_or(np.isclose(x,0.0,atol=atol),np.isclose(x,1.0,atol=atol)) for x in np.mod(projectionAlongPV1,1)])
             along2 = np.array([np.logical_or(np.isclose(x,0.0,atol=atol),np.isclose(x,1.0,atol=atol)) for x in np.mod(projectionAlongPV2,1)])
-            
-            
         
         # Either we found a peak along planeVector1 or planeVector2
         if np.sum(along1)> 0:
@@ -1103,8 +833,6 @@ class DataSet(object):
             axisOffset = 90.0 # planeVector2 is along the y-axis, e.i. 90 deg rotated from x
             peakUsedForAlignment = {'HKL':   planeVector2*projectionAlongPV2[along2][0],
                                     'QxQyQz':foundPeakPositions[along2][0]}
-    
-    
         
         # 9) 
         # Calculate the actual position of the peak found along planeVector1 or planeVector2
@@ -1190,7 +918,6 @@ class DataSet(object):
         saved as sample.peakUsedForAlignment as a dictionary with 'HKL' and 'QxQyQz' holding
         suggested HKL point and original QxQyQz position.
         
-        
         """
         peakPositions = []
         peakWeights = []
@@ -1202,7 +929,6 @@ class DataSet(object):
                 warnings.simplefilter("ignore")
                 Intensities = np.divide(Intensities[0],Intensities[1])
             
-            
             # 2)
             possiblePeaks = Intensities>threshold
             ints = Intensities[possiblePeaks]
@@ -1210,8 +936,6 @@ class DataSet(object):
             centerPoints = [b[:-1,:-1,:-1]+0.5*dB for b,dB in zip(bins,[dx,dy,dz])]
             
             positions = np.array([b[possiblePeaks] for b in centerPoints]).T
-            
-            
             
             # 3) assuming worse resolution out of plane
             distanceFunctionLocal = lambda a,b: _tools.distance(a,b,dx=1.0,dy=1.0,dz=0.5)
@@ -1225,7 +949,6 @@ class DataSet(object):
         peakWeights = np.concatenate(peakWeights)
         # 4) 
         peaks = _tools.clusterPoints(peakPositions,peakWeights,distanceThreshold=distanceThreshold,distanceFunction=distanceFunctionLocal)
-        
         
         foundPeakPositions = np.array([p.position for p in peaks])
         
@@ -1444,9 +1167,8 @@ class DataSet(object):
 
         q1Rotated,q2Rotated = [np.dot(rotMatrix,q) for q in [q1,q2]]
 
-        A31,A41 = np.asarray(TasUBlibDEG.calcTasQAngles(np.eye(3),np.array([0.0,0.0,-1.0]),ss=1,A3Off = 0.0,qe=[*q1Rotated,E,E]))[:2]#[[-1,1]]
-
-        A32,A42 = np.asarray(TasUBlibDEG.calcTasQAngles(np.eye(3),np.array([0.0,0.0,-1.0]),ss=1,A3Off = 0.0,qe=[*q2Rotated,E,E]))[:2]#[[-1,1]]
+        A31,A41,_ = TasUBlibDEG.converterToA3A4Z(*q1Rotated,Ki=self[0].Ki,Kf=self[0].Ki,A4Sign=-1,radius=self[0].radius)
+        A32,A42,_ = TasUBlibDEG.converterToA3A4Z(*q2Rotated,Ki=self[0].Ki,Kf=self[0].Ki,A4Sign=-1,radius=self[0].radius)
 
         # H K L A3 A4 sgu sgl Ei Ef
         R1 = [*HKL1, A31, A41, 0.0, 0.0, E, E]
@@ -1503,9 +1225,6 @@ class DataSet(object):
                
             4) Above step is repeated with custom distanceThreshold
         
-            
-        
-        
         """
         peakPositions = []
         peakWeights = []
@@ -1517,7 +1236,6 @@ class DataSet(object):
                 warnings.simplefilter("ignore")
                 Intensities = np.divide(Intensities[0],Intensities[1])
             
-            
             # 2)
             possiblePeaks = Intensities>threshold
             
@@ -1526,8 +1244,6 @@ class DataSet(object):
             centerPoints = [b[:-1,:-1,:-1]+0.5*dB for b,dB in zip(bins,[dx,dy,dz])]
             
             positions = np.array([b[possiblePeaks] for b in centerPoints]).T
-            
-            
             
             # 3) assuming worse resolution out of plane
             distanceFunctionLocal = lambda a,b: _tools.distance(a,b,dx=1.0,dy=1.0,dz=0.5)
@@ -1545,7 +1261,6 @@ class DataSet(object):
         # 4) 
         self.peaks = _tools.clusterPoints(peakPositions,peakWeights,distanceThreshold=distanceThreshold,distanceFunction=distanceFunctionLocal,fileName=df.fileName)
         
-        
         foundPeakPositions = np.array([p.position for p in self.peaks])
 
         lenghtInQ = np.array([np.linalg.norm(vec) for vec in foundPeakPositions])
@@ -1559,13 +1274,7 @@ class DataSet(object):
 
         return foundPeakPositions, lenghtInQ, posIn2Theta, foundPeakDic
 
-
-
-
-
-
     def rotateAroundScatteringNormal(self,rotation=0.0):
-        
         """
         Function to rotate a dataSet around the surface normal. Projection vectors are updated not change direction, e.g. stay along x and y axis
         rotation (float): angle to rotate dataSet around scattering plane normal
@@ -1584,6 +1293,204 @@ class DataSet(object):
             sample.offsetA3 = offsetA3
             sample.UB = np.dot(sample.ROT.T,np.dot(sample.projectionB,np.linalg.inv(sample.projectionVectors)))
 
+
+    def boxIntegration(self,peakDic,roi=True,saveFig=False,title=None,integrationList=None,closeFigures=False,plane=None):
+        """
+
+        boxIntegration creates a region of interest on the detector (roi) and sum all intensity in the roi for a range of A3. 
+        Peak positions on the detector is defined by the user. 
+        No optiization methods avaliable.
+
+        peakDic has the form:
+
+        peakDic = { }
+        peakDic['300'] = {
+                    'h' : 3,
+                    'k' : 0,
+                    'l' : 0,
+                    'df' : 0,
+                    'A3_center' : 103, 
+                    'A3_minus' : 20, 
+                    'A3_pluss' : 20, 
+                    'tth' : 113.8, 
+                    'tth_minus' : 1, 
+                    'tth_pluss' : 1, 
+                    'startZ' : 50, 
+                    'stopZ' : 100, 
+                    'vmin' : 0,
+                    'vmax' : 0.002,
+                  }
+
+        '300' : is the name of the peak
+        'h' : Miller index
+        'k' : Miller index
+        'l' : Miller index
+        'df' : index of the dataFile in the dataSet where the peak is
+        'A3_center' : Center position of the peak in A3
+        'A3_minus' : range in frames on the lower bound side of the peak 
+        'A3_pluss' : range in frames on the higher bound side of the peak
+        'tth' : 2tw of the peak
+        'tth_minus' : lower bound limit in 2th
+        'tth_pluss' : lower bound limit in 2th 
+        'startZ' : lower bound for pixels on detector
+        'stopZ' : higher bound for pixels on detector
+        'vmin' : vmin for box integration plot
+        'vmax' : vmax for box integration plot
+        
+        roi=True, Plot the rois on the detector for all A3
+        saveFig=False, Save the figures, give str to add into the name used for saving
+        title=None, Title for A3 figure
+        integrationList=None, if you only want to integrate some peaks in your dictonary, give a list with str for the peak name
+        closeFigures=False, for closing figures after a peak is integrated
+
+        returns peakDic with:
+                peakDic[peak]['summed_counts'] = np.sum(counts)
+                peakDic[peak]['peak_cut'] = [xdata,ydata]
+                peakDic[peak]['fit'] = [H,x0,sigma,FWHM,integrated]
+        
+        """
+
+        if integrationList is None:
+            integrationList = []
+            for peak in peakDic: 
+                integrationList.append(peak)
+
+        for peak in peakDic:
+        
+            if peak in integrationList:
+                        
+                df = self[peakDic[peak]['df']]   
+                
+                # vertical range in pixcel
+                startZ = peakDic[peak]['startZ']
+                stopZ = peakDic[peak]['stopZ']
+                
+                # # # peak position
+                tth = np.abs(peakDic[peak]['tth'])
+                tth_minus = peakDic[peak]['tth_minus']
+                tth_pluss = peakDic[peak]['tth_pluss']
+                
+                # # # twoTheta range
+                startThetaVal = -(tth - tth_minus)
+                stopThetaVal = -(tth +  tth_pluss)
+                
+                startTheta = np.argmin(np.abs(df.twoTheta[64]-startThetaVal))
+                stopTheta = np.argmin(np.abs(df.twoTheta[64]-stopThetaVal))
+                
+                # # # A3 range
+                A3_center = peakDic[peak]['A3_center']
+                A3_minus = peakDic[peak]['A3_minus']
+                A3_pluss = peakDic[peak]['A3_pluss']
+                
+                # Find index of A3
+                absolute_differences = np.abs(df.A3 - A3_center)
+                A3_center = np.argmin(absolute_differences)
+                
+                startA3 = A3_center - A3_minus
+                stopA3 = A3_center + A3_pluss
+                
+                a3StepDegrees=(max(df.A3)-min(df.A3))/len(df.A3)
+                A3Steps = abs(stopA3-startA3)
+                A3StepSign = np.sign(stopA3-startA3)
+                sttRange = (stopA3-startA3)*a3StepDegrees*2
+                
+                sttStepDegreesToIndex = np.diff(df.twoTheta[65])[0]
+                sttSteps = A3StepSign*sttRange/sttStepDegreesToIndex
+                sttOffset = np.linspace(-sttSteps*0.5,sttSteps*0.5,A3Steps).astype(int)
+                
+                countsAllTwoTheta = df.intensity[startA3:stopA3,startZ:stopZ,:].sum(axis=(1))
+                monitors = df.monitor[startA3:stopA3]
+                
+                counts = []
+                
+                for i,offset in enumerate(sttOffset):
+                    counts.append(countsAllTwoTheta[i,startTheta+offset:stopTheta+offset].sum())
+                
+                counts = np.asarray(counts) / monitors 
+                
+                xdata = df.A3[startA3:stopA3]
+                ydata = counts
+                
+                H, A, x0, sigma = gauss_fit(xdata, ydata)
+                FWHM = 2.35482 * sigma
+               
+                #Now calculate more points for the plot
+                step = 0.01
+                plotx = []
+                ploty = []
+                
+                for value in np.arange(min(xdata),max(xdata)+step,step):
+                    plotx.append(value)
+                    ploty.append(gauss(value, H, A, x0, sigma))
+                
+                fig,ax = plt.subplots()
+                ax.plot(xdata, ydata, 'bo--', linewidth=1, markersize=6,label='data')
+                ax.plot(plotx, ploty, 'r', label='fit')
+                plt.xlabel('A3 [deg.]')
+                plt.ylabel('Intensity [arb. units]')
+
+                if title is not None:
+                    if plane is not None:
+                        plt.title(f'{title} - {peak} in {plane}')
+                    else:
+                        plt.title(f'{title} - {peak}')
+                
+                if saveFig is not False:
+                        fig.savefig(saveFig+f'{peak}.png',format='png')    
+                
+                # integrated intensity of peak
+                integrated = A * np.sqrt(2*np.pi) * np.abs(sigma)    # this is wrong?
+                
+                print(f'\nFit of {peak} yields:')
+                print('The offset of the gaussian baseline is', np.round(H,5))
+                print('The center of the gaussian fit is', np.round(x0,3))
+                print('The sigma of the gaussian fit is', np.round(sigma,5))
+                print('The maximum intensity of the gaussian fit is', np.round(H + A,3))
+                print('The Amplitude of the gaussian fit is', np.round(A,3))
+                print('The FWHM of the gaussian fit is', np.round(FWHM,3))
+                print('The integrated intensity is',np.round(integrated,3))   # this is wrong?
+                ################################################
+                
+                # export integrated intensities
+                peakDic[peak]['summed_counts'] = np.sum(counts)
+                peakDic[peak]['peak_cut'] = [xdata,ydata]
+                peakDic[peak]['monitors'] = monitors
+                peakDic[peak]['fit'] = [H,x0,sigma,FWHM,integrated]
+                
+                if roi:
+                    # plot rois
+                    total = len(df.A3[startA3:stopA3])
+                    rows = int(np.floor(np.sqrt(total)))
+                    cols = int(np.ceil(np.sqrt(total)))
+                    
+                    fig,Ax = plt.subplots(nrows=rows,ncols=cols,figsize=(15,12))
+                    Ax = Ax.flatten()
+                    II = []
+                    
+                    vmin = peakDic[peak]['vmin']
+                    vmax = peakDic[peak]['vmax']
+                    
+                    for a3,A3Idx,offset,ax in zip(df.A3[startA3:stopA3],range(startA3,stopA3), sttOffset ,Ax):
+                        c = df.counts[A3Idx,startZ:stopZ,startTheta+offset:stopTheta+offset]/df.monitor[A3Idx].reshape(-1,1)
+                        offsetVal = sttStepDegreesToIndex*offset
+                        II.append(ax.imshow(c,origin='lower',extent=(startThetaVal+offsetVal,stopThetaVal+offsetVal,startZ,stopZ),vmin=vmin,vmax=vmax))
+                        ax.set_xlabel('Two Theta [deg.]')
+                        ax.set_ylabel('z [pixcel]')
+                        ax.set_title(f'A3: {str(a3)}')
+                        ax.axis('auto')
+                    
+                    fig.tight_layout()
+                    
+                    for i in II:
+                        i.set_clim(vmin,vmax)
+                    
+                    if saveFig is not False:
+                        fig.savefig(saveFig+f'{peak}_roi.png',format='png')   
+
+                if closeFigures is True:
+                    plt.close('all') 
+
+        return peakDic
 
     def subtractBkgRange(self,bkgStart,bkgEnd,saveToFile=False, saveToNewFile = False):
         """Function generate background as defined by a range of the first dataFile of the dataSet
@@ -1626,7 +1533,7 @@ class DataSet(object):
 
                     folderType = '/'.join(HDFTranslation['backgroundType'].split('/')[:-1])
                     nameType = HDFTranslation['backgroundType'].split('/')[-1]
-                    f[folderType].create_dataset(nameType,data=np.string_(['powder']))
+                    f[folderType].create_dataset(nameType,data=np.bytes_(['powder']))
             else:
                 fg._background = newBG
 
@@ -1651,9 +1558,6 @@ class DataSet(object):
             - saveToNewFile (string) If provided, and saveToFile is True, save a new file with the background subtraction (default False)
             
         """
-
-        # for fg,bg in zip(self,ds2):
-        #     fg._counts = fg.counts-bg.counts
         
         for I,(fg,bg) in enumerate(zip(self,dsBG)):
             newBG = bg.counts
@@ -1679,17 +1583,17 @@ class DataSet(object):
 
                     folderType = '/'.join(HDFTranslation['backgroundType'].split('/')[:-1])
                     nameType = HDFTranslation['backgroundType'].split('/')[-1]
-                    f[folderType].create_dataset(nameType,data=np.string_(['singleCrystal']))
+                    f[folderType].create_dataset(nameType,data=np.bytes_(['singleCrystal']))
             else:
                 fg._background = newBG
 
             fg.hasBackground = True
             fg.backgroundType = 'singleCrystal'
                   
-
+    def calcualteHKLToA3A4Z(self,H,K,L,Print=True,A4Sign=-1):
+        return self[0].calcualteHKLToA3A4Z(H,K,L,Print=Print,A4Sign=A4Sign)
 
     def export_PSI_format(self,dTheta=0.125,twoThetaOffset=0,bins=None,hourNormalization=False,outFile=None,addTitle=None,outFolder=None,useMask=False,maxAngle=5,applyCalibration=True,correctedTwoTheta=True,sampleName=True,sampleTitle=True,temperature=False,magneticField=False,electricField=False,fileNumber=False,waveLength=False):
-
         """
         The function takes a data set and merge the files.
         Outputs a .dat file in PSI format (Fullprof inst. 8)
@@ -1765,7 +1669,6 @@ class DataSet(object):
         
         # find mean monitor
         meanMonitor = np.median(monitor)
-        intensity[np.isnan(intensity)] = -1
 
         # rescale intensity and err
         if hourNormalization is False:
@@ -1851,8 +1754,9 @@ class DataSet(object):
         bMon = [df.protonBeam for df in self]
         pMon = [df.monitor for df in self]
         sMon = [[0.0]]
-        
-        timeMin, timeMax = [func([df.time for df in self]) for func in minmax]
+
+        flattened_times = [time for df in self for time in df.time]
+        timeMin, timeMax = [func(flattened_times) for func in minmax]
         sMonMin, sMonMax = [func(sMon) for func in minmax]
         bMonMin, bMonMax = [func(bMon) for func in minmax]
         aMon = np.mean([0.0 for df in self])
@@ -1911,7 +1815,6 @@ class DataSet(object):
             sf.write(fileString)
 
     def export_xye_format(self,dTheta=0.125,twoThetaOffset=0,bins=None,hourNormalization=False,outFile=None,addTitle=None,outFolder=None,useMask=False,maxAngle=5,applyCalibration=True,correctedTwoTheta=True,sampleName=True,sampleTitle=True,temperature=False,magneticField=False,electricField=False,fileNumber=False,waveLength=False):
-
         """
         The function takes a data set and merge the files.
         Outputs a .xye file in with a comment line with info and xye data
@@ -1934,21 +1837,15 @@ class DataSet(object):
                 
             - sampleName (bool): Include sample name in filename. Default is True.
             - sampleTitle (bool): Include sample title in filename. Default is True.
-        
             - temperature (bool): Include temperature in filename. Default is False.
-        
             - magneticField (bool): Include magnetic field in filename. Default is False.
-        
             - electricField (bool): Include electric field in filename. Default is False.
-        
             - fileNumber (bool): Include sample number in filename. Default is False.
             - waveLength (bool): Include waveLength in filename. Default is False. 
             
         Kwargs for sumDetector:
             - twoThetaBins (array): Actual bins used for binning (default [min(twoTheta)-dTheta/2,max(twoTheta)+dTheta/2] in steps of dTheta=0.125 Deg)
-                
             - applyCalibration (bool): Use normalization files (default True)
-                
             - correctedTwoTheta (bool): Use corrected two theta for 2D data (default true)
             
         Returns:
@@ -1964,7 +1861,6 @@ class DataSet(object):
             ...    if np.any(np.isnan(df.monitor)) or np.any(np.isclose(df.monitor,0.0)):
             ...        df.monitor = np.ones_like(df.monitor)
             >>> export_xye_format(ds)
-            
         """
 
         twoTheta = np.asarray([[func(np.abs(df.twoTheta)) for func in [np.min,np.max]] for df in self])
@@ -2027,9 +1923,6 @@ class DataSet(object):
         electricFields = [df.electricField for df in self]
         elec = np.mean(electricFields)
 
-        # fileNumbers = str(self.fileName) 
-        # fileNumbers_short = str(int(self.fileName[0].split('n')[-1].split('.')[0]))  # 
-        
         if len(self) == 1:
             year = 2022
             fileNumbers = str(int(self[0].fileName.split('n')[-1].split('.')[0]))
@@ -2045,7 +1938,6 @@ class DataSet(object):
         else:
             titleLine3= '# '+' '.join(["{:7.3f}".format(x) for x in [start,step,stop]])+" {:7.0f}".format(oneHourMonitor)+', sample="'+samName+'"'
        
-        
         if outFile is None:
             saveFile = "DMC"
             if hourNormalization == True:
@@ -2087,6 +1979,12 @@ class DataSet(object):
          
 
     def updateDataFiles(self,key,value):
+        """Update a property across all data files
+        
+        Args:
+            - key (str): parameter name
+            - value (float): parameter value
+        """
         if np.all([hasattr(df,key) for df in self]): # all datafiles have the key
             try:
                 length = len(value)
@@ -2112,8 +2010,6 @@ class DataSet(object):
                 raise AttributeError('DataFiles do not contain',key)
             else:
                 raise AttributeError('Not all DataFiles do not contain',key)
-
-
 
     def cutQPlane(self,points, width, dQx = None, dQy = None, xBins =None, yBins =None, rlu=False, steps=None, sample = None):
         """Perform QPlane cut where points within +-0.5*width are collapsed onto the plane and binned into xBins and yBins
@@ -2193,7 +2089,7 @@ class DataSet(object):
                 mask = df.mask[idx[0]:idx[-1]]
                 
                 # Check that the points are in the plane and take only the local x and y coordinates
-                inside = np.logical_or(np.abs(q[2]-translation)<width*0.5,mask.flatten())
+                inside = np.logical_and(np.abs(q[2]-translation)<width*0.5,np.logical_not(mask.flatten()))
                 q = q[:2,inside]
                 print(df.fileName,'from',idx[0],'to',idx[-1])
                 if q.shape[1] == 0:
@@ -2242,7 +2138,6 @@ class DataSet(object):
                 mon = df.monitor[idx[0]:idx[1]]
                 mon=np.repeat(np.repeat(mon[:,np.newaxis],dat.shape[1],axis=1)[:,:,np.newaxis],dat.shape[2],axis=-1)
                 
-                
                 stepsTaken+=steps
 
                 I = df.counts[idx[0]:idx[1]]
@@ -2267,31 +2162,26 @@ class DataSet(object):
 
         return returndata,bins,totalRotMat,translation
 
-
-
     def plotQPlane(self,points, width, sample=None, dQx = None, dQy = None, xBins =None, yBins =None, rlu=False, steps=None,log=False,ax=None,rmcFile=False,**kwargs):
-        #self,QzMin,QzMax,xBinTolerance=0.03,yBinTolerance=0.03,steps=None,log=False,ax=None,rlu=False,rmcFile=False,**kwargs
-        # self,points, width, dQx = None, dQy = None, xBins =None, yBins =None, rlu=False, steps=None
-        # raise NotImplementedError('TODODODODODDO!!')
         """Wrapper for plotting tool to show binned intensities in the Q plane between provided Qz values.
-            
-            
-        Args: 
-            
-            - QzMin (float): Lower qz limit (Default None).
-            
-            - QzMax (float): Upper qz limit (Default None).
+
+        Args:
+            - points (list): List of three points within the wanted plane. X is parallel to point 2 - point 1 (p1, p2, p3 = points)
+            - width (float): Total width of QPlane in units of 1/AA or rlu depending on the rlu flag
+        
         Kwargs:
-           
-            - xBinTolerance (float): bin sizes along x direction (default 0.05). If enlargen is true, this is the minimum bin size.
-            - yBinTolerance (float): bin sizes along y direction (default 0.05). If enlargen is true, this is the minimum bin size.
-            
+        
+            - dQx (float): Step size along x if xBins is not provided (default None)
+            - dQy (float): Step size along y if yBins is not provided (default None)
+            - xBins (list): Binning edges along x, overwrites dQx (default None)
+            - yBins (list): Binning edges along y, overwrites dQy (default None)
+            - rlu (bool): If true utilize sample UB otherwise perform no rotation (default False)
+            - steps (int): Number of a3 step computated at once when performing operation (default len(df))
+            - sample (Sample): Use specified sample for RLU axis if RLU = True (default None = self.sample[0])
             - log (bool): Plot intensities as the logarithm (default False).
-            
             - ax (matplotlib axes): Axes in which the data is plotted (default None). If None, the function creates a new axes object.
             - rlu (bool): If true and axis is None, a new reciprocal lattice axis is created and used for plotting (default True).
             - vmin (float): Lower limit for colorbar (default min(Intensity)).
-            
             - vmax (float): Upper limit for colorbar (default max(Intensity)).
             - colorbar (bool): If True, a colorbar is created in figure (default False)
             - zorder (int): If provided decides the z ordering of plot (default 10)
@@ -2306,8 +2196,7 @@ class DataSet(object):
         .. note::
             The axes object has a new method denoted 'set_clim' taking two parameters (VMin and VMax) used to change axes colouring.
             The axes object has a new method denoted 'to_csv' taking one parameter, fileName, which is where the csv is saved.
-            
-            
+
         """
         
         if 'zorder' in kwargs:
@@ -2321,7 +2210,6 @@ class DataSet(object):
             kwargs = _tools.without_keys(dictionary=kwargs,keys='cmap')
         else:
             cmap = None
-
 
         returndata,bins,rotationMatrix,translation = self.cutQPlane(points=points,sample=sample,width=width,dQx=dQx,dQy=dQy,xBins=xBins,yBins=yBins,rlu=rlu,steps=steps)
 
@@ -2391,9 +2279,6 @@ class DataSet(object):
         ax.set_aspect('equal')
         ax.grid(True, zorder=0)
         
-        
-        
-
         if 'pmeshs' in ax.__dict__:
             ax.pmeshs = np.concatenate([ax.pmeshs,np.asarray(pmeshs)],axis=0)
         else:
@@ -2431,7 +2316,12 @@ class DataSet(object):
             QxCenter = 0.25*(Qx[:-1,:-1]+Qx[:-1,1:]+Qx[1:,1:]+Qx[1:,:-1])
             QyCenter = 0.25*(Qy[:-1,:-1]+Qy[:-1,1:]+Qy[1:,1:]+Qy[1:,:-1])
             QzCenter = np.full(Qx[:-1,:-1].shape,ax.QzMean)
-            H,K,L = ax.sample.calculateQxQyQzToHKL(QxCenter,QyCenter,QzCenter)
+
+            QxQyQz_AX = np.asarray([QxCenter,QyCenter,QzCenter]) # size [3,Nx,Ny]
+            inversRot = np.linalg.inv(ax.sample.ROT)
+            QxQyQz_DF = np.einsum('ij,j...->i...',inversRot,QxQyQz_AX)
+
+            H,K,L = ax.sample.calculateQxQyQzToHKL(*QxQyQz_DF)
             intensity,monitorCount,Normalization,NormCount = ax.data
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
@@ -2464,6 +2354,7 @@ class DataSet(object):
 
         ax.data = [ax.intensity,ax.monitorCount,ax.Normalization,ax.NormCount]
         return ax,returndata,bins
+
     def setProjectionVectors(self,p1,p2,p3=None):
         """Set or update the projection vectors used for the View3D
         
@@ -2480,9 +2371,6 @@ class DataSet(object):
         for sample in self.sample:
             sample.setProjectionVectors(p1=p1,p2=p2,p3=p3)
 
-            
-    
-            
             
 def add(*listinput,PSI=True,xye=False,folder=None,outFolder=None,dataYear=None,dTheta=0.125,twoThetaOffset=0,bins=None,outFile=None,addTitle=None,useMask=True,onlyHR=False,maxAngle=5,hourNormalization=True,onlyNorm=True,applyCalibration=True,correctedTwoTheta=True,sampleName=True,sampleTitle=True,temperature=False,magneticField=False,electricField=False,fileNumber=False,waveLength=False):
 
@@ -2556,7 +2444,7 @@ def add(*listinput,PSI=True,xye=False,folder=None,outFolder=None,dataYear=None,d
             elemnt = elemnt.replace('"','').replace("'","").replace('(','').replace(')','').replace('[','').replace(']','').strip(',')
             listOfDataFiles += f"{elemnt},"
         print(f"Export of added files: {listOfDataFiles[:-1]}")
-        inputNumber = _tools.fileListGenerator(listOfDataFiles[:-1],folder,year=dataYear)
+        inputNumber = _tools.fileListGenerator(listOfDataFiles[:-1],folder=folder,year=dataYear)
         ds = DataSet(inputNumber)
         try:
             if PSI is True and onlyHR is False:
@@ -2583,13 +2471,8 @@ def add(*listinput,PSI=True,xye=False,folder=None,outFolder=None,dataYear=None,d
                 print(f"Cannot export! File is wrong format: {elemnt}")                    
 
 
-# add(565,566,567,(570),'571-573',[574],sampleName=False,temperature=False)
-
-
 def export(*listinput,PSI=True,xye=False,folder=None,outFolder=None,dataYear=None,dTheta=0.125,twoThetaOffset=0,bins=None,outFile=None,addTitle=None,useMask=True,onlyHR=False,maxAngle=5,hourNormalization=True,onlyNorm=True,applyCalibration=True,correctedTwoTheta=True,sampleName=True,sampleTitle=True,temperature=False,magneticField=False,electricField=False,fileNumber=False,waveLength=False):
-
     """
-    
     Takes a set file numbers and export induvidually. 
     The input is read as a tuple and can be formatted as int, str, list, and arguments separated by comma is export induvidually. 
     If one argument is a list or str, multiple filenumbers can be given inside, and they will be added/merged.
@@ -2680,16 +2563,8 @@ def export(*listinput,PSI=True,xye=False,folder=None,outFolder=None,dataYear=Non
                 print(f"Cannot export! File is wrong format: {elemnt}")                    
 
 
-
-
-
-# export(565,'566',[567,568,570,571],'570-573',(574,575),sampleName=False,temperature=False)  
-        
-
 def exportAll(*listinput,PSI=True,xye=False,folder=None,outFolder=None,dataYear=None,dTheta=0.125,twoThetaOffset=0,bins=None,outFile=None,addTitle=None,useMask=True,onlyHR=False,maxAngle=5,hourNormalization=True,onlyNorm=True,applyCalibration=True,correctedTwoTheta=True,sampleName=True,sampleTitle=True,temperature=False,magneticField=False,electricField=False,fileNumber=False,waveLength=False):
-
     """
-    
     Takes a set file numbers and export induvidually. 
     The input is read as a tuple and can be formatted as int, str, list, and arguments separated by comma is export induvidually. 
     If one argument is a list or str, multiple filenumbers can be given inside, and they will be added/merged.
@@ -2781,9 +2656,6 @@ def exportAll(*listinput,PSI=True,xye=False,folder=None,outFolder=None,dataYear=
                         ds.export_xye_format(dTheta=dTheta,twoThetaOffset=twoThetaOffset,bins=bins,outFile=outFile,addTitle=addTitle,outFolder=outFolder,useMask=useMask,maxAngle=maxAngle,hourNormalization=hourNormalization,applyCalibration=applyCalibration,correctedTwoTheta=correctedTwoTheta,sampleName=sampleName,sampleTitle=sampleTitle,temperature=temperature,magneticField=magneticField,electricField=electricField,fileNumber=fileNumber,waveLength=waveLength)    
             except:
                     print(f"Cannot export! File is wrong format: {elemnt}")                    
-
-
-
 
 def export_from(startFile,PSI=True,xye=False,folder=None,outFolder=None,dataYear=None,dTheta=0.125,twoThetaOffset=0,bins=None,outFile=None,addTitle=None,useMask=True,onlyHR=False,maxAngle=5,hourNormalization=True,onlyNorm=True,applyCalibration=True,correctedTwoTheta=True,sampleName=True,sampleTitle=True,temperature=False,magneticField=False,electricField=False,fileNumber=False,waveLength=False):
 
@@ -2884,14 +2756,6 @@ def export_from(startFile,PSI=True,xye=False,folder=None,outFolder=None,dataYear
                 print(f"Cannot export! File is wrong format: {file}")                    
 
 
-
-            
-# export_from(587,sampleName=False,temperature=False)    
-
-
-
-
-
 def export_from_to(startFile,endFile,PSI=True,xye=False,folder=None,outFolder=None,dataYear=None,dTheta=0.125,twoThetaOffset=0,bins=None,outFile=None,addTitle=None,useMask=True,onlyHR=False,maxAngle=5,hourNormalization=True,onlyNorm=True,applyCalibration=True,correctedTwoTheta=True,sampleName=True,sampleTitle=True,temperature=False,magneticField=False,electricField=False,fileNumber=False,waveLength=False):
 
     """
@@ -2988,19 +2852,8 @@ def export_from_to(startFile,endFile,PSI=True,xye=False,folder=None,outFolder=No
 
 
 
-
-# export_from_to(565,570,sampleName=False,temperature=False)
-
-
-
-
-
-
-
 def export_list(listinput,PSI=True,xye=False,folder=None,outFolder=None,dataYear=None,dTheta=0.125,twoThetaOffset=0,bins=None,outFile=None,addTitle=None,useMask=True,onlyHR=False,maxAngle=5,hourNormalization=True,onlyNorm=True,applyCalibration=True,correctedTwoTheta=True,sampleName=True,sampleTitle=True,temperature=False,magneticField=False,electricField=False,fileNumber=False,waveLength=False):
-
     """
-    
     Takes a list and export all elements induvidually. If a list is given inside the list, these files will be added/merged.
     Exports PSI and xye format file for all scans. 
     
@@ -3088,17 +2941,9 @@ def export_list(listinput,PSI=True,xye=False,folder=None,outFolder=None,dataYear
         except:
                 print(f"Cannot export! File is wrong format: {file}")                    
 
-
-
-
-# export_list([565,566,567,[569,570]],sampleName=False,temperature=False)            
-                
-
                 
 def subtract_PSI(file1,file2,outFile=None,folder=None,outFolder=None):
-
     """
-    
     This function takes two .dat files in PSI format and export a differnce curve with correct uncertainties. 
     
     The second file is scaled after the monitor of the first file.
@@ -3191,16 +3036,9 @@ def subtract_PSI(file1,file2,outFile=None,folder=None,outFolder=None):
 
     with open(os.path.join(outFolder,saveFile)+".dat",'w') as sf:
         sf.write(fileString)
-    
-    
-    
-# subtract_PSI('DMC_565','DMC_573')
-
 
 def subtract_xye(file1,file2,outFile=None,folder=None,outFolder=None):
-
     """
-    
     This function takes two .xye files and export a differnce curve with correct uncertainties. 
     
     The second file is scaled after the monitor of the first file.
@@ -3273,9 +3111,6 @@ def subtract_xye(file1,file2,outFile=None,folder=None,outFolder=None):
         np.savetxt(sf,saveData.T,delimiter='  ')
         sf.close()
 
-        
-    # subtract_xye('DMC_565','DMC_573')
-
 def subtract(file1,file2,PSI=True,xye=True,outFile=None,folder=None,outFolder=None):
     """
     This function takes two files and export a differnce curve with correct uncertainties. 
@@ -3313,11 +3148,15 @@ def subtract(file1,file2,PSI=True,xye=True,outFile=None,folder=None,outFolder=No
         except:
             print('Cannot subtract xye format files')
         
-        
-#subtract('DMC_565.xye','DMC_573')
-
 def DMCsort(filelist,sortKey):
-    
+    """Sort a list of files based on a sortKey
+    Args:
+        - filelist (list): List of data file locations to sort. 
+        - sortKey (str): sorting key
+
+    return:
+        sorted list
+    """
     names =  shallowRead(filelist,[str(sortKey)])
     
     listOfFiles = []
@@ -3472,8 +3311,6 @@ def export_help():
     print(" ")
     print(" ")
     print(" ")
-    
-
 
 from matplotlib.ticker import FuncFormatter
 

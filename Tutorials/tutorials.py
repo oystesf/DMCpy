@@ -43,7 +43,9 @@ mainText = """.. _Tutorials:
 
 Tutorials
 ---------
-Main text about the tutorials below..
+Below is a list of tutorials highlighting the capabilities of DMCpy in regards to a variety of different applications. It ranges from an overall explanation 
+of how to generate *DataFile* and *DataSet* objects over direct plotting of the detector images to generation of the UB matrix, cuts and background subtraction. 
+Below are all of the tutorials for DMCpy. Some sample data has been made available `here`_
 
 .. toctree::
    :maxdepth: 1
@@ -58,7 +60,7 @@ for tut in tutorials:
     tutorialText.append(str(os.path.relpath(tut,common)).replace('\\','/'))
 
 
-text = mainText+'\n   '+'\n   '.join(tutorialText)+'\n\n'
+text = mainText+'\n   '+'\n   '.join(tutorialText)+'\n\n'+'.. _here: https://dataverse.no/dataset.xhtml?persistentId=doi:10.18710/5H6KYK\n\n'
 
 
 
