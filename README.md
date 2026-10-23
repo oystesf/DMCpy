@@ -20,6 +20,23 @@ This will install the software within the environment allowing data analysis of 
 
 > **_NOTE:_**  For neutron powder experiments, the pre-installed DMCpy version on the instrument computer is sufficient to convert, calibrate, and extract powder patterns to be used in crystallography software (like [FullProf](https://www.ill.eu/sites/fullprof/), [Jana](https://doi.org/10.1515/zkri-2023-0005), etc.)
 
+### Optional parts
+
+```
+pip install DMCpy[speed]    # numba: compiled kernels for the single-crystal cuts and binning
+pip install DMCpy[gui]      # PyQt5: the graphical front end
+```
+
+Without numba everything still runs, on equivalent numpy code that gives the same numbers to rounding (1e-14).
+
+## Graphical front end
+
+```
+dmcgui [data_folder]
+```
+
+or `python -m DMCpy.gui [data_folder]`. One window for a single-crystal experiment: a catalogue of the raw files, the sample (cell, propagation vectors, a first UB from two reflections), the UB refined from many reflections (also without a starting orientation), integrated intensities by five methods with the integrated region shown on the data and export for FullProf, a planner of what an A3 range reaches, the detector and the 3D viewer, and 1D and 2D cuts. The settings are kept in the user's configuration folder, or in the file named by the environment variable `DMCGUI_CONFIG`.
+
 ## Documentation and Tutorials
 A series of tutorials and explanations of features have been prepared for DMCpy and is available through our [ReadTheDocs page](https://dmcpy.readthedocs.io/en/latest/). Here, both an introduction to the neutron instrument as well as the most used analysis methods are presented.
 

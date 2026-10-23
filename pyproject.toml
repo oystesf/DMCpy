@@ -51,6 +51,22 @@ classifiers = [
   "Operating System :: OS Independent"
 ]
 
+[project.optional-dependencies]
+# Numba compiles the inner reduction kernels in DMCpy/_numba.py: the cut1D
+# cylinder filter, the cutQPlane rotate/filter/gather, and the uniform-bin
+# histogram used by _tools.histogramdd. Without numba each of those falls back
+# to equivalent numpy code, so DMCpy works either way and returns the same
+# numbers; installing it makes single-crystal cuts several times faster.
+#   pip install DMCpy[speed]
+speed = [
+  "numba>=0.57",
+]
+# The graphical front end, DMCpy.gui (command: dmcgui). PySide2 works as well.
+#   pip install DMCpy[gui]
+gui = [
+  "PyQt5",
+]
+
 [project.urls]
 Homepage = "https://www.psi.ch/en/sinq/dmc/"
 Documentation = "https://DMCpy.readthedocs.org"
@@ -59,6 +75,9 @@ Repository = "https://github.com/Jakob-Lass/DMCPy.git"
 
 [project.scripts]
 DMCSpy = "DMCpy.CommandLineScripts.DMCS:main"
+
+[project.gui-scripts]
+dmcgui = "DMCpy.gui:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
