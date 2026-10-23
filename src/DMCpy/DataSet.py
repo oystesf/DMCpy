@@ -7,7 +7,7 @@ import pandas as pd
 import shutil
 import os, copy
 import json, os, time
-from DMCpy import DataFile, _tools, Viewer3D, RLUAxes, TasUBlibDEG
+from DMCpy import DataFile, _tools, Viewer3D, RLUAxes, TasUBlibDEG, _numba
 from DMCpy.FileStructure import shallowRead, HDFCountsBG, HDFTranslation
 from DMCpy._tools import gauss, gauss_fit
 import warnings
@@ -334,12 +334,64 @@ class DataSet(object):
         else:
             axes = None
 
-        Data,bins,_ = self.binData3D(dqx,dqy,dqz,rlu=rlu,raw=raw,steps=steps)
+        # the whole file at once takes several GB; the result does not depend
+        # on the chunks beyond the rounding of the single-precision monitor
+        Data,bins,_ = self.binData3D(dqx,dqy,dqz,rlu=rlu,raw=raw,steps=20 if steps is None else steps)
 
         Data*=multiplicationFactor
 
         return Viewer3D.Viewer3D(Data,bins,axis=axis, ax=axes, grid=grid, log=log, outputFunction=outputFunction, cmap=cmap)
     
+    def clearCache(self):
+        """Release the cached counts of every file (see DataFile.clearCache)."""
+        for df in self:
+            df.clearCache()
+
+    def _binData3DFused(self,dqx,dqy,dqz,rlu,raw,steps):
+        """binData3D through the compiled kernel: every pixel is rotated and
+        binned in one pass and the position arrays are never built. Returns
+        None when numba is absent, and the general code takes over."""
+        if not _numba.HAS_NUMBA:
+            return None
+        minimas,maximas = [],[]
+        for df in self:
+            low,high = _numba.extents3D(df.rotMat,df.sample.ROT if rlu else None,df.q_temp.reshape(3,-1))
+            minimas.append(low)
+            maximas.append(high)
+        extremePositions = np.array([np.min(minimas,axis=0),np.max(maximas,axis=0)]).T
+        bins = _tools.calculateBins(dqx,dqy,dqz,extremePositions)
+        edges = [bins[0][:,0,0],bins[1][0,:,0],bins[2][0,0,:]]
+        returndata = None
+        for df in self:
+            if steps is None:
+                steps = len(df)
+            P = df.countShape[1]*df.countShape[2]
+            normFlat = np.asarray(df.normalization,dtype=float).reshape(-1,P)[0]
+            for idx in _tools.arange(0,len(df),steps):
+                print(df.fileName,'from',idx[0],'to',idx[-1])
+                n = idx[1]-idx[0]
+                local = _numba.bin3D(df.rotMat[:,:,idx[0]:idx[1]],df.sample.ROT if rlu else None,
+                                     df.q_temp.reshape(3,-1),
+                                     df.counts[idx[0]:idx[1]].reshape(n,P),normFlat,
+                                     df.mask[idx[0]:idx[1]].reshape(n,P),df.monitor[idx[0]:idx[1]],raw,edges)
+                if local is None:
+                    return None
+                # as the general code does: the monitor in its own precision
+                # and the number of pixel-steps as integers, chunk by chunk
+                local = [local[0],local[1].astype(df.monitor.dtype),local[2].astype(int),local[3]]
+                if returndata is None:
+                    returndata = local
+                else:
+                    for data,newData in zip(returndata,local):
+                        data+=newData
+        with np.errstate(divide='ignore',invalid='ignore'):
+            intensities = np.divide(returndata[0],returndata[1])
+            errors = np.divide(np.sqrt(returndata[3]),returndata[1])
+        NaNs = returndata[2]==0
+        intensities[NaNs]=np.nan
+        errors[NaNs]=np.nan
+        return intensities,bins,errors
+
     def binData3D(self,dqx,dqy,dqz,rlu=True,raw=False,steps=10):
         """
         Bin scattering data in equi-sized bins.
@@ -355,8 +407,14 @@ class DataSet(object):
         Returns:
             - Intensities (float): Scattering intensity
             - bins (float): bin edges in 3D
-            - Errors (float): Errors corresponding ot the intensities
+            - Errors (float): Errors corresponding ot the intensities, from counting
+              statistics: the square root of the summed variance of what was
+              summed (counts, or counts over normalization squared), over the
+              summed monitor
         """
+        fused = self._binData3DFused(dqx,dqy,dqz,rlu,raw,steps)
+        if fused is not None:
+            return fused
         maximas = []
         minimas = []
         for df in self:
@@ -404,7 +462,15 @@ class DataSet(object):
                 if True:
                     pos = pos.transpose(1,0,2,3)
                     boolMask = np.logical_not(df.mask[idx[0]:idx[1]].flatten())
-                    localReturndata,_ = _tools.binData3D(dqx,dqy,dqz,pos=pos.reshape(3,-1)[:,boolMask],data=dat.flatten()[boolMask],mon=mon.flatten()[boolMask],bins = bins)
+                    # variance of what was summed: the counts, over the
+                    # normalization squared unless raw
+                    variance = np.abs(df.countsSliced(slice(idx[0],idx[1])))
+                    if not raw:
+                        variance = variance/np.asarray(df.normalization,dtype=float).reshape(1,dat.shape[1],dat.shape[2])**2
+                    # binned with the data in one pass (as the third weight),
+                    # so that the bin of every pixel is found once
+                    summed,monitor,localVariance,count = _tools.binData3D(dqx,dqy,dqz,pos=pos.reshape(3,-1)[:,boolMask],data=dat.flatten()[boolMask],mon=mon.flatten()[boolMask],norm=variance.flatten()[boolMask],bins = bins)[0]
+                    localReturndata = [summed,monitor,count,localVariance]
 
                     if returndata is None:
                         returndata = localReturndata
@@ -417,8 +483,8 @@ class DataSet(object):
         with warnings.catch_warnings() as w:
             warnings.simplefilter("ignore")
             intensities = np.divide(returndata[0],returndata[1])
-            errors = np.divide(np.sqrt(returndata[0]),returndata[1])
-        NaNs = returndata[-1]==0
+            errors = np.divide(np.sqrt(returndata[3]),returndata[1])
+        NaNs = returndata[2]==0
         intensities[NaNs]=np.nan
         errors[NaNs]=np.nan
         return intensities,bins,errors
@@ -471,14 +537,19 @@ class DataSet(object):
         Kwargs:
             - rlu (bool): If True, P1 and P2 are in HKL, otherwise in QxQyQz (default True)
             - stepSize (float): Size of bins along cut direction in units of [1/AA] (default 0.01)
-            - width (float): Integration width orthogonal to cut in units of [1/AA] (default 0.02)
-            - raw (bool): If True, do not normalize data (default False)
-            - optimize (bool): If True, perform optimized cutting (default True)
+            - width (float): Full width of the cut orthogonal to it and to the vertical axis, in units of [1/AA] (default 0.05)
+            - widthZ (float): Full width of the cut in the remaining orthogonal direction (vertical for an in-plane cut), in units of [1/AA] (default 0.05). The cross-section is an ellipse, i.e. a cylinder when width == widthZ.
+            - raw (bool): If True, do not apply the detector normalization (default False)
+            - optimize (bool): No longer used; every pixel is tested directly. Kept so existing calls work.
+            - steps (int): Number of A3 steps treated at once (default None, the whole file). Does not change the result.
         Returns:
             - Pos,Int, Errors
-            
+
+        Masked pixels (df.mask) are excluded. The intensity is the mean over
+        the contributing pixels, sum(counts)*N/(sum(monitor)*sum(normalization)),
+        as in cutQPlane.
         """
-        intensities = None
+        returndata = None
         for df in self:
             if rlu:
                 QStart = df.sample.calculateHKLToQxQyQz(*P1)
@@ -499,104 +570,58 @@ class DataSet(object):
             
             bins = np.arange(-stepSize*0.5,np.abs(stopAlong)+stepSize*0.51,stepSize)
             
-            intensity = []
-            pos = []
+            # Unit vectors across the cut: u orthogonal to the cut and to the
+            # vertical axis, v completing the set. For a vertical cut u is
+            # along x.
+            direction = directionVector.ravel()
+            u = np.cross(direction,np.array([0.0,0.0,1.0]))
+            if np.linalg.norm(u)<1e-8:
+                u = np.array([1.0,0.0,0.0])
+            u *= 1.0/np.linalg.norm(u)
+            v = np.cross(direction,u)
+
             if steps is None:
                 steps = len(df)
             for idx in _tools.arange(0,len(df),steps):
                 print(df.fileName,'from',idx[0],'to',idx[-1])
-                if not raw:
-                    data = df.intensitySliced(slice(idx[0],idx[1]))
+                nA3Chunk = idx[1]-idx[0]
+                P = df.countShape[1]*df.countShape[2]
+                if raw:
+                    normFlat = np.ones(P)
                 else:
-                    data = df.countsSliced(slice(idx[0],idx[1]))
-                if optimize:
-                
-                    optimizationStepInPlane = 0.05
-                    optimizationStepInPlane = np.min([optimizationStepInPlane,width*0.6])
+                    normFlat = np.asarray(df.normalization,dtype=float).reshape(-1,P)[0]
 
-                    ## Define boundig box
-                    direction = QStop-QStart
-                    directionLength=np.linalg.norm(direction)
-                    direction*=1.0/directionLength
-                    orthogonal = np.cross(direction,np.array([0,0,1]))
-                    orthogonalVertical = np.cross(direction,orthogonal)
+                # Fused rotate + tube test + gather. The cut axes are rotated
+                # once per A3 step instead of the pixels, so df.q is never
+                # built, every pixel is tested (which makes the former
+                # bounding-box pre-selection of `optimize` unnecessary), the
+                # detector mask is honoured, and counts, monitor and
+                # normalization come back per surviving pixel.
+                pos,I,mon,Norm = _numba.rotateTubeGather(
+                    df.rotMat[:,:,idx[0]:idx[1]],
+                    df.q_temp.reshape(3,-1),
+                    df.counts[idx[0]:idx[1]].reshape(nA3Chunk,P),
+                    df.mask[idx[0]:idx[1]].reshape(nA3Chunk,P),
+                    df.monitor[idx[0]:idx[1]],
+                    normFlat,
+                    np.asarray(QStart,dtype=float).ravel(),direction,u,v,
+                    width,widthZ,stepSize,float(np.abs(stopAlong)),
+                )
 
-
-                    # Factor between actual cut and width used for cutoff
-                    expansionFactor = 1.15
-                    effectiveWidth = expansionFactor*width
-                        
-                    startEdge = QStart.reshape(3,1)+np.arange(-effectiveWidth*0.5,effectiveWidth*0.51,optimizationStepInPlane).reshape(1,-1)*orthogonal.reshape(3,1)-stepSize*direction.reshape(3,1)
-                    endEdge = QStop.reshape(3,1)+np.arange(-effectiveWidth*0.5,effectiveWidth*0.51,optimizationStepInPlane).reshape(1,-1)*orthogonal.reshape(3,1)+stepSize*direction.reshape(3,1)
-                    rightEdge = QStart.reshape(3,1)+0.5*effectiveWidth*orthogonal.reshape(3,1)+np.arange(-stepSize,directionLength+stepSize,optimizationStepInPlane)*direction.reshape(3,1)
-                    leftEdge =  QStart.reshape(3,1)-0.5*effectiveWidth*orthogonal.reshape(3,1)+np.arange(-stepSize,directionLength+stepSize,optimizationStepInPlane)*direction.reshape(3,1)
-
-                    voff = (effectiveWidth*0.5*orthogonalVertical).reshape(3,1)
-
-                    checkPositions = np.concatenate([startEdge+voff,endEdge+voff,
-                                                    rightEdge+voff,leftEdge+voff,
-                                                    startEdge-voff,endEdge-voff,
-                                                    rightEdge-voff,leftEdge-voff],axis=1)
-                    # Calculate the corresponding A3, A4, and Z positions
-
-                    A3,A4,Z = np.array([TasUBlibDEG.converterToA3A4Z(*pos,df.Ki,df.Ki,A4Sign=-1,radius=df.radius) for pos in checkPositions.T]).T
-
-                    # remove nan-values
-                    A4NonNaN = np.logical_not(np.isnan(A4))
-                    A3 = A3[A4NonNaN]
-                    A4 = A4[A4NonNaN]
-                    Z = Z[A4NonNaN]
-                    
-
-                    A3Min,A3Max = [f(A3) for f in [np.nanmin,np.nanmax]]
-                    A4Min,A4Max = [f(A4) for f in [np.nanmin,np.nanmax]]
-                    ZMin,ZMax = [f(Z) for f in [np.nanmin,np.nanmax]]
-
-                    # Find and sort ascending the indices        
-                    twoThetaInside = np.logical_and(df.twoTheta[0]>A4Min,df.twoTheta[0]<A4Max)
-                    A3Inside = np.logical_and(df.A3[idx[0]:idx[1]]>A3Min,df.A3[idx[0]:idx[1]]<A3Max)
-                    ZInside = np.logical_and(df.verticalPosition>ZMin,df.verticalPosition<ZMax)
-
-
-                    mask = np.zeros_like(data,dtype=bool)
-                    mask[A3Inside,:,:]=True
-                    mask[:,:,twoThetaInside]=True
-                    mask[:,ZInside,:]=True
-
-                    data = data[mask]
-                    relativePosition = df.q[idx[0]:idx[1]][:,mask]-QStart.reshape(3,-1)
-
-                    
+                chunk = _tools.histogramdd([sign*pos],bins=[bins],weights=[I,mon,Norm],returnCounts=True)
+                if returndata is None:
+                    returndata = chunk
                 else:
-                    relativePosition = df.q[idx[0]:idx[1]].reshape(3,-1)-QStart.reshape(3,-1)
-                
-                along = np.einsum('ij,i...->...j',relativePosition,directionVector)
-                    
-                orthogonal = np.linalg.norm(relativePosition-along*directionVector,axis=0)
-                
-                orthogonal = np.linalg.norm(relativePosition-along*directionVector,axis=0)
-                test1 = (orthogonal<width*0.5).flatten()
-                test2 = (along[0]>-stepSize).flatten()
-                test3 = (along[0]<np.linalg.norm(stopAlong)+stepSize).flatten()
-                
-                insideQ = np.all([test1,test2,test3],axis=0)
-            
-                intensity = data.flatten()[insideQ]
-                pos = sign*along.flatten()[insideQ]
+                    returndata = [rd+x for rd,x in zip(returndata,chunk)]
 
-                    
-                weights = [intensity]
-                _intensities,_normCounts = _tools.histogramdd(pos.reshape(-1,1),bins=[bins],weights=weights,returnCounts=True)
-                _monitors = np.full_like(_intensities,df.monitor[0])
-                if intensities is None:
-                    intensities,normCounts,monitors = _intensities,_normCounts,_monitors
-                else:
-                    intensities+=_intensities
-                    normCounts+=_normCounts
-                    monitors += _monitors
-            
-        I = np.divide(intensities,monitors)
-        errors = np.divide(np.sqrt(intensities),monitors)
+        # Same normalisation as cutQPlane/plotQPlane: summed counts over summed
+        # monitor and summed detector normalization, times the number of
+        # contributing pixels. Independent of how the scan was chunked.
+        intensities,monitors,normalizations,normCounts = returndata
+        with np.errstate(divide='ignore',invalid='ignore'):
+            scale = normCounts/(monitors*normalizations)
+            I = intensities*scale
+            errors = np.sqrt(intensities)*scale
         I[normCounts==0]=np.nan
         I[errors==0]=np.nan
         binCentres = 0.5*(bins[:-1]+bins[1:])
@@ -1534,8 +1559,13 @@ class DataSet(object):
                     folderType = '/'.join(HDFTranslation['backgroundType'].split('/')[:-1])
                     nameType = HDFTranslation['backgroundType'].split('/')[-1]
                     f[folderType].create_dataset(nameType,data=np.bytes_(['powder']))
+                # The background now lives in the file: drop both caches so
+                # the next access re-reads it and subtracts it.
+                fg._background = None
+                fg._counts = None
             else:
                 fg._background = newBG
+                fg._counts = None  # invalidate cached bg-subtracted counts
 
             fg.hasBackground = True
             fg.backgroundType = 'powder'
@@ -1584,8 +1614,13 @@ class DataSet(object):
                     folderType = '/'.join(HDFTranslation['backgroundType'].split('/')[:-1])
                     nameType = HDFTranslation['backgroundType'].split('/')[-1]
                     f[folderType].create_dataset(nameType,data=np.bytes_(['singleCrystal']))
+                # The background now lives in the file: drop both caches so
+                # the next access re-reads it and subtracts it.
+                fg._background = None
+                fg._counts = None
             else:
                 fg._background = newBG
+                fg._counts = None  # invalidate cached bg-subtracted counts
 
             fg.hasBackground = True
             fg.backgroundType = 'singleCrystal'
@@ -2085,20 +2120,43 @@ class DataSet(object):
             
             for idx in _tools.arange(0,len(df),steps):
                 
-                q = np.einsum('ij,jk->ik',totalRotMatDF,df.q[idx[0]:idx[-1]].reshape(3,-1),optimize='greedy')
                 mask = df.mask[idx[0]:idx[-1]]
-                
-                # Check that the points are in the plane and take only the local x and y coordinates
-                inside = np.logical_and(np.abs(q[2]-translation)<width*0.5,np.logical_not(mask.flatten()))
-                q = q[:2,inside]
+                chunkShape = mask.shape  # (nA3_chunk, nZ, nTwoTheta)
+                nA3Chunk = chunkShape[0]
+                P = chunkShape[1]*chunkShape[2]
+
+                # Fused rotate + band filter + weight gather.
+                #
+                # The A3 rotation df.rotMat[:,:,a] and the plane rotation
+                # totalRotMatDF compose into one 3x3 per A3 step, so the
+                # detector vectors df.q_temp (which are A3-independent) can be
+                # rotated on the fly. Only the out-of-plane component is needed
+                # for the slab test; qx and qy are evaluated for the survivors
+                # only. This replaces two full (3, nA3, nZ, nTwoTheta) float64
+                # arrays -- over 1 GB per chunk for a 301 x 128 x 1152 scan --
+                # with no large temporary at all.
+                #
+                # qx and qy come back separately so the autoBins min/max below
+                # work unchanged.
+                combinedRotMat = np.einsum('ij,jka->ika',totalRotMatDF,
+                                           df.rotMat[:,:,idx[0]:idx[-1]])
+                qx, qy, I, mon, Norm = _numba.rotateFilterGather(
+                    combinedRotMat,
+                    df.q_temp.reshape(3,-1),
+                    df.counts[idx[0]:idx[1]].reshape(nA3Chunk,P),
+                    mask.reshape(nA3Chunk,P),
+                    df.monitor[idx[0]:idx[1]],
+                    df.normalization.ravel(),
+                    translation, width,
+                )
                 print(df.fileName,'from',idx[0],'to',idx[-1])
-                if q.shape[1] == 0:
+                if qx.size == 0:
                     print('Empty slices. Continuing...')
                     continue
                 if autoBins:
-                    
-                    xMin,xMax = q[0].min(), q[0].max()
-                    yMin,yMax = q[1].min(), q[1].max()
+
+                    xMin,xMax = qx.min(), qx.max()
+                    yMin,yMax = qy.min(), qy.max()
                     if bins is None: # initial calculation of bins
                         xBins = np.arange(xMin-0.51*dQx,xMax+0.51*dQx,dQx)
                         yBins = np.arange(yMin-0.51*dQy,yMax+0.51*dQy,dQy)
@@ -2133,23 +2191,15 @@ class DataSet(object):
                                 dat.append(mat)
                             returndata = dat          
                 
-                dat = df.intensitySliced(slice(idx[0],idx[1]))
-                    
-                mon = df.monitor[idx[0]:idx[1]]
-                mon=np.repeat(np.repeat(mon[:,np.newaxis],dat.shape[1],axis=1)[:,:,np.newaxis],dat.shape[2],axis=-1)
-                
                 stepsTaken+=steps
 
-                I = df.counts[idx[0]:idx[1]]
-                Norm = df.normalization#[idx[0]:idx[1]]
-                Norm = np.repeat(Norm[np.newaxis],len(I),axis=0).flatten()[inside]
-                
-                I = I.flatten()[inside]
-                dat = dat.flatten()[inside]
-                mon = mon.flatten()[inside]
                 weights = [I,mon,Norm]
-                
-                intensity,monitorCount,Normalization,NormCount = _tools.histogramdd(q.T,bins=(xBins,yBins),weights=weights,returnCounts=True)
+                # Pass qx and qy as separate columns; histogramdd's uniform-bin
+                # path consumes them directly instead of column_stacking them
+                # into an (N, 2) copy.
+                samples = [qx, qy]
+
+                intensity,monitorCount,Normalization,NormCount = _tools.histogramdd(samples,bins=(xBins,yBins),weights=weights,returnCounts=True)
 
                 if returndata is None:
                     returndata = [intensity,monitorCount,Normalization,NormCount]
@@ -3285,7 +3335,7 @@ def export_help():
     print("      >>> export_list([565,566,567,570],temperature=False,xye=False)")
     print("      >>> export_list([565,566,567,[568,569,570]]) # This is an example of list inside a list. 568,569,570 will be merged in this case. ")
     print('      >>> add("565,567,570-573",outFile="mergefilename")')
-    print('      >>> export(565,folder=r"Path\To\Data\Folder")   #Note r"..." notation')      
+    print('      >>> export(565,folder=r"Path\\To\\Data\\Folder")   #Note r"..." notation')      
     print(" ")
     print(" Most important kewords and aguments:")
     print("     - dTheta (float): stepsize of binning if no bins is given (default is 0.125)")

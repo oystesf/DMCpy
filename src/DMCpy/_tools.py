@@ -11,6 +11,7 @@ import pickle
 import h5py as hdf
 import datetime, shutil
 from DMCpy.FileStructure import shallowRead, HDFTranslationAlternatives, HDFTranslation, HDFCounts
+from DMCpy import _numba
 from scipy.optimize import curve_fit
 import DMCpy
 
@@ -1058,13 +1059,22 @@ def histogramdd(sample, bins, weights, returnCounts = False):
 
     """
 
-    try:
-        # Sample is an ND-array.
-        N, D = sample.shape
-    except (AttributeError, ValueError):
-        # Sample is a sequence of 1D arrays.
-        sample = np.atleast_2d(sample).T
-        N, D = sample.shape
+    # Keep the per-dimension columns around: the uniform-bin fast path below
+    # consumes them directly, which avoids materialising (and copying) the
+    # (N, D) sample array when the caller already has separate coordinate
+    # arrays -- a 700 MB memcpy per chunk in cutQPlane.
+    if isinstance(sample, (list, tuple)):
+        sampleColumns = [np.asarray(c).ravel() for c in sample]
+        N, D = sampleColumns[0].size, len(sampleColumns)
+        sample = None
+    else:
+        try:
+            # Sample is an ND-array.
+            N, D = sample.shape
+        except (AttributeError, ValueError):
+            sample = np.atleast_2d(sample).T
+            N, D = sample.shape
+        sampleColumns = [sample[:, i] for i in range(D)]
 
 
     try:
@@ -1084,6 +1094,21 @@ def histogramdd(sample, bins, weights, returnCounts = False):
         edges[i] = np.asarray(bins[i])
         nbin[i] = len(edges[i])+1
     
+
+    # Fast path: every binning DMCpy generates comes from np.arange and is
+    # therefore uniform. For uniform edges the bin index is arithmetic, which
+    # replaces the O(N log B) np.searchsorted below plus one np.bincount pass
+    # per weight with a single fused pass. Falls through to the generic code
+    # below for non-uniform bins, D>2, or when numba is unavailable.
+    fast = _numba.histogramUniform(sampleColumns, edges, weights)
+    if fast is not None:
+        histograms, counts = fast
+        if returnCounts:
+            histograms = histograms + [counts]
+        return histograms
+
+    if sample is None:  # generic path needs the stacked (N, D) layout
+        sample = np.column_stack(sampleColumns)
 
     # Compute the bin number each sample falls into.
     Ncount = tuple(

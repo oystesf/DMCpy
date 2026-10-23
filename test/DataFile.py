@@ -37,7 +37,8 @@ def test_load():
 
     # If detector is assumed to be flat, twoTheta and correctedTwoTheta are the same at middle
     
-    assert(np.all(np.isclose(np.mean(testDF.correctedTwoTheta[0,[63,64],:],axis=0),testDF.twoTheta[63,:],atol=0.06)))
+    # twoTheta runs from 0 to -132 degrees; the corrected one is the scattering angle itself
+    assert(np.all(np.isclose(np.mean(testDF.correctedTwoTheta[0,[63,64],:],axis=0),np.abs(testDF.twoTheta[63,:]),atol=0.06)))
 
     #testDF = DataFile.DataFile(os.path.join('data','dmc2018n000401 - Copy.hdf'))
 

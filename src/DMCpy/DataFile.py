@@ -14,6 +14,8 @@ from DMCpy.TasUBlibDEG import converterToA3A4Z
 import warnings
 
 import copy
+import zlib
+from concurrent.futures import ThreadPoolExecutor
 from DMCpy._tools import KwargChecker, MPLKwargs, roundPower
 from DMCpy import Sample
 from DMCpy.FileStructure import HDFCounts, HDFCountsBG, HDFTranslation, HDFTranslationAlternatives, HDFTranslationDefault, HDFTranslationFunctions
@@ -25,7 +27,7 @@ scanTypes = ['Old Data','Powder','A3']
 
 def decode(item):
     """Test and decode item to utf8"""
-    if hasattr(item,'__len__'):
+    if hasattr(item,'__len__') and np.ndim(item)>0: # a 0-d array has __len__ and no length
         if len(item)>0:
             if hasattr(item[0],'decode'):
                 item = item[0].decode('utf8')
@@ -80,7 +82,7 @@ def findCalibration(fileName):
     if not year in calibrationDict.keys():
         warnings.warn('Calibration files for year {} (extracted from file name "{}") is'.format(year,fileName)+\
             ' not covered in calibration tables. Please update to newest version by invoking "pip install --upgrade DMCpy"')
-        calibration = np.ones_like((128,1152))
+        calibration = np.ones((128,1152))
         calibrationName = 'None'
         return calibration,calibrationName
         #raise FileNotFoundError('Calibration files for year {} (extracted from file name "{}") is'.format(year,fileName)+\
@@ -99,6 +101,36 @@ def findCalibration(fileName):
     calibrationName = yearCalib['names'][idx]
     calibration = yearCalib[calibrationName]
     return calibration,calibrationName
+
+def readCounts(filePath,workers=8):
+    """The detector counts of a file. Reading them is decompressing them --
+    gzip, one chunk per scan step, on one thread in h5py -- so the chunks are
+    read as they are and decompressed on several threads (zlib releases the
+    GIL). A file that is not stored that way is read the plain way."""
+    with hdf.File(filePath,mode='r') as f:
+        dataset = f.get(HDFCounts)
+        plain = dataset.chunks is None or dataset.compression != 'gzip' or dataset.shuffle \
+            or dataset.fletcher32 or dataset.scaleoffset is not None or dataset.ndim != 3 \
+            or tuple(dataset.chunks[1:]) != tuple(dataset.shape[1:]) or dataset.chunks[0] != 1 \
+            or dataset.dtype.byteorder not in ('=','|','<' if np.little_endian else '>')
+        if plain:
+            return np.array(dataset)
+        out = np.empty(dataset.shape,dataset.dtype)
+        try:
+            chunks = [dataset.id.read_direct_chunk((i,0,0)) for i in range(dataset.shape[0])]
+        except Exception:
+            return np.array(dataset)
+        # a chunk written with a filter skipped is not gzip: leave those files to h5py
+        if any(filterMask != 0 for filterMask,_data in chunks):
+            return np.array(dataset)
+        packed = [data for _filterMask,data in chunks]
+
+    def unpack(i):
+        out[i] = np.frombuffer(zlib.decompress(packed[i]),dtype=out.dtype).reshape(out.shape[1:])
+    with ThreadPoolExecutor(workers) as pool:
+        list(pool.map(unpack,range(len(packed))))
+    return out
+
 
 # Custom class designed to perform a lazy q calculation. Usage:
 # All calculations are needed: q[None]
@@ -127,7 +159,11 @@ def getInstrument(file):
     return file.get(location)
 
 
-@KwargChecker(include=['radius','twoTheta','verticalPosition','twoThetaPosition','forcePowder','sampleOffsetZ']+list(HDFTranslation.keys()))
+#: Distance between two rows of the detector (m): the pitch of its read-out strips
+STRIP_PITCH = 1.6e-3
+
+
+@KwargChecker(include=['radius','twoTheta','verticalPosition','twoThetaPosition','forcePowder','sampleOffsetZ','beamFollowsSample']+list(HDFTranslation.keys()))
 def loadDataFile(fileLocation=None,fileType='Unknown',unitCell=None,forcePowder=False,**kwargs):
     """Load DMC data file, either powder or single crystal data.
     
@@ -175,13 +211,21 @@ def loadDataFile(fileLocation=None,fileType='Unknown',unitCell=None,forcePowder=
         kwargs['radius'] = 0.8
 
     if not 'verticalPosition' in kwargs:
-        kwargs['verticalPosition'] = np.linspace(-0.1,0.1,repeats,endpoint=True)
+        # The detector is read out in strips 1.6 mm apart (specification of the
+        # detector), which puts the centres of 128 rows at +-101.6 mm. Until
+        # 2026 this was linspace(-0.1, 0.1), a pitch of 1.575 mm; the bend of
+        # powder lines on the detector gives 1.020(2) of that, i.e. 1.6 mm.
+        kwargs['verticalPosition'] = (np.arange(repeats)-0.5*(repeats-1))*STRIP_PITCH
 
     if 'sampleOffsetZ' in kwargs:
         temp_sampleOffsetZ = kwargs['sampleOffsetZ']
         del kwargs['sampleOffsetZ']
     else:
         temp_sampleOffsetZ = None
+    # which beam model a sample height is turned into Q with: before the height is set
+    if 'beamFollowsSample' in kwargs:
+        df.beamFollowsSample = bool(kwargs['beamFollowsSample'])
+        del kwargs['beamFollowsSample']
 
     # Overwrite parameters provided in the kwargs
     for key,item in kwargs.items():
@@ -203,11 +247,18 @@ def loadDataFile(fileLocation=None,fileType='Unknown',unitCell=None,forcePowder=
 
     year,month,date = [int(x) for x in df.startTime.replace('T',' ').split(' ')[0].split('-')]
     if year == 2022:
-        df.mask[0,-2,:] = True
+        df.mask[:,-2,:] = True
 
     if year == 2023:
-        df.mask[0,-1,:] = True
-        df.mask[0,:,-1] = True
+        df.mask[:,-1,:] = True
+        df.mask[:,:,-1] = True
+
+    # A pixel with no efficiency has no intensity, only a division by zero.
+    # (The normalization of a powder file has a leading axis of one, that of
+    # a single-crystal file has none.)
+    dead = np.asarray(df.normalization)<=0
+    if dead.size == int(np.prod(df.mask.shape[1:])):
+        df.mask[:,dead.reshape(df.mask.shape[1:])] = True
 
     return df
 
@@ -415,7 +466,12 @@ class DataFile(object):
     def twoThetaOffset(self,dTheta):
         self._twoThetaOffset = dTheta
         self.twoTheta = np.repeat((np.linspace(0,-132,1152) + self._detector_position + self._twoThetaOffset)[np.newaxis],self.countShape[1],axis=0)
-        self.calculateQ()
+        # The pixel positions are built from twoTheta, so they have to be
+        # rebuilt for the offset to reach Q; calculateQ alone left Q unchanged.
+        if hasattr(self,'pixelPosition'):
+            self._rebuildGeometry()
+        else:
+            self.calculateQ()
 
     @property
     def wavelength(self):
@@ -446,21 +502,37 @@ class DataFile(object):
     @sampleOffsetZ.setter
     def sampleOffsetZ(self,sampleOffsetZ):
         self._sampleOffsetZ = sampleOffsetZ
+        self._rebuildGeometry()
+
+    def _rebuildGeometry(self):
+        """Recompute pixel positions and Q after a geometry parameter changed,
+        keeping the mask: initializeQ starts from an empty one."""
+        mask = getattr(self,'mask',None) if hasattr(self,'pixelPosition') else None
         self.initializeQ()
-        self.calculateQ()
-        
+        if mask is not None:
+            self.mask = mask
+
     def calculateQ(self):
         """Calculate Q and qx,qy,qz using the current A3 values"""
         if not (hasattr(self,'Ki') and hasattr(self,'twoTheta')
                 and hasattr(self,'alpha') and hasattr(self,'A3')):
             return 
 
-        self.neu = np.rad2deg(np.arctan2(self.sampleOffsetZ,self.monochromatorDistance))
+        # A sample at height sampleOffsetZ (metres, along +z) sees every pixel
+        # from there, so the scattered direction is pixel - (0,0,offset). On
+        # DMC the beam is focused on the centre of the goniometer and is not
+        # tilted by the offset; with a flat monochromator it can follow the
+        # sample, which beamFollowsSample = True switches on.
+        if getattr(self,'beamFollowsSample',False):
+            self.neu = np.rad2deg(np.arctan2(self.sampleOffsetZ,self.monochromatorDistance))
+        else:
+            self.neu = 0.0
         self.ki = np.array([0.0,np.cos(np.deg2rad(self.neu)),np.sin(np.deg2rad(self.neu))])*self.Ki# along ki=2pi/lambda with y (Lumsden2005)
         self.ki.shape = (3,1,1)
 
-        self.kf = self.Ki*self.pixelPosition/np.linalg.norm(self.pixelPosition,axis=0)
-           
+        seenFromSample = self.pixelPosition-np.array([0.0,0.0,self.sampleOffsetZ]).reshape(3,1,1)
+        self.kf = self.Ki*seenFromSample/np.linalg.norm(seenFromSample,axis=0)
+
         if self.fileType.lower() == 'singlecrystal': # A3 Scan
             # rotate kf to correct for A3
             zero = np.zeros_like(self.A3)
@@ -470,7 +542,8 @@ class DataFile(object):
 
             self.q = lazyQ(self.rotMat, self.q_temp)
 
-            self.Q = np.repeat(np.linalg.norm(self.q[0],axis=0),self.countShape[0],axis=0)
+            # |Q| does not depend on A3: a view, not nSteps copies (339 MB a file)
+            self.Q = np.broadcast_to(np.linalg.norm(self.q[0],axis=0),self.countShape)
         else:
             self.qLocal = self.ki-self.kf
             self.Q = np.array([np.linalg.norm(self.qLocal,axis=0)])
@@ -745,7 +818,7 @@ class DataFile(object):
             if isinstance(skey,np.ndarray):
                 try:
                     if not np.all(np.isclose(skey,okey)):
-                        if not np.all(np.isnan(skey),np.isnan(okey)):
+                        if not (np.all(np.isnan(skey)) and np.all(np.isnan(okey))):
                             dif.append(key)
                 except (TypeError, AttributeError,ValueError):
                     if np.all(skey!=okey):
@@ -757,52 +830,51 @@ class DataFile(object):
 
     @property
     def counts(self):
+        # Lazy-cache the background-subtracted counts. Previously this
+        # re-opened the HDF5 file and re-allocated on every access, which
+        # dominated single-crystal reduction time when called per chunk.
+        # Invalidated by subtractBkgRange / directSubtractDS by setting
+        # self._counts = None alongside self._background = newBG.
         if self._counts is None:
+            raw = readCounts(os.path.join(self.folder,self.fileName)).reshape(self.countShape)
             if self.hasBackground:
-                bg = self.background
-            else:
-                bg = 0
-            with hdf.File(os.path.join(self.folder,self.fileName),mode='r') as f:
-                return (np.array(f.get(HDFCounts))).reshape(self.countShape)-bg
-        else:
-            return self._counts.reshape(self.countShape)
-    
+                raw = raw - self.background
+            self._counts = raw
+        return self._counts.reshape(self.countShape)
+
+    def clearCache(self):
+        """Release the cached counts (355 MB for a scan of 301 steps). They
+        are read again from the file when next needed. A background held in
+        memory is kept: it may exist nowhere else."""
+        self._counts = None
+
     def countsSliced(self,sl):
-        if self._counts is None:
-            if self.hasBackground:
-                bg = self.background[sl]
-            else:
-                bg = 0
-            with hdf.File(os.path.join(self.folder,self.fileName),mode='r') as f:
-                return np.array(f.get(HDFCounts)[sl])-bg
-        else:
-            return self._counts[sl]
-        
+        # Force full cache population via the property, then slice. Previous
+        # behaviour re-read the HDF5 slice from disk on every call, which
+        # dominated reduction time in workflows that call countsSliced once
+        # per chunk over many chunks (cut1D, cutQPlane, binData3D).
+        return self.counts[sl]
+
     @property
     def background(self):
         if self._background is None:
             with hdf.File(os.path.join(self.folder,self.fileName),mode='r') as f:
-                if self.backgroundType == 'powder':
-                    bg = np.repeat(np.array(f.get(HDFCountsBG))[np.newaxis],repeats=self.countShape[0],axis=0)
-                else:
-                    if self.fileType == 'powder':
-                        bg = np.array(f.get(HDFCountsBG)).sum(axis=(0,1)).reshape(self.countShape)
-                    else:
-                        bg = np.array(f.get(HDFCountsBG)).reshape(self.countShape)
-                return bg
-        else:
-            return self._background.reshape(self.countShape)
-    
+                bg = np.array(f.get(HDFCountsBG))
+            if self.backgroundType != 'powder':
+                if self.fileType == 'powder':
+                    bg = bg.sum(axis=(0,1))
+                bg = bg.reshape(self.countShape)
+            self._background = bg
+        bg = self._background
+        if bg.size != np.prod(self.countShape):
+            # A 'powder' background is one detector frame applied to every
+            # scan step. Broadcast it rather than caching nSteps copies.
+            return np.broadcast_to(bg.reshape(self.countShape[1:]),self.countShape)
+        return bg.reshape(self.countShape)
+
     def backgroundSliced(self,sl):
-        if self._background is None:
-            with hdf.File(os.path.join(self.folder,self.fileName),mode='r') as f:
-                if self.backgroundType == 'powder':
-                    bg = np.repeat(np.array(f.get(HDFCountsBG))[np.newaxis],repeats=len(sl),axis=0)
-                else:
-                    bg = np.array(f.get(HDFCountsBG)[sl])
-                return bg
-        else:
-            return self._background[sl]
+        # Force full cache population via the property, then slice.
+        return self.background[sl]
     
             
 
@@ -820,7 +892,10 @@ class DataFile(object):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             if self.fileType.lower() == 'singlecrystal':
-                return np.divide(self.countsSliced(sl),self.normalization[np.newaxis])
+                counts = self.countsSliced(sl)
+                if counts.ndim == 2: # one step: the same shape intensity[sl] has
+                    return np.divide(counts,self.normalization)
+                return np.divide(counts,self.normalization[np.newaxis])
             else:
                 return np.divide(self.countsSliced(sl),self.normalization)
             #return np.divide(self.countsSliced(sl),self.normalization[sl])

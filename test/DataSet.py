@@ -68,7 +68,7 @@ def test_plot():
 
 
     ds = DataSet.DataSet(dataFiles)
-    ds[0].monitor[0] = np.array([1.0])
+    ds[0].monitor[0] = 1.0
     
     Ax, bins, intensity, error, monitor = ds.plotTwoTheta()
 
