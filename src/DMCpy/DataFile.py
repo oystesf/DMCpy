@@ -20,7 +20,7 @@ from DMCpy._tools import KwargChecker, MPLKwargs, roundPower
 from DMCpy import Sample
 from DMCpy.FileStructure import HDFCounts, HDFCountsBG, HDFTranslation, HDFTranslationAlternatives, HDFTranslationDefault, HDFTranslationFunctions
 from DMCpy.FileStructure import HDFInstrumentTranslation, HDFInstrumentTranslationFunctions, extraAttributes, possibleAttributes 
-from DMCpy.FileStructure import HDFTypes, HDFUnits, shallowRead
+from DMCpy.FileStructure import HDFTypes, HDFUnits, shallowRead, checkSteps
 
 
 scanTypes = ['Old Data','Powder','A3']
@@ -265,6 +265,9 @@ def loadDataFile(fileLocation=None,fileType='Unknown',unitCell=None,forcePowder=
 
 
 class DataFile(object):
+    _backgroundScale = None # factor of the background for every step
+    _backgroundVariance = 0.0 # variance of the background, before it is scaled, over the background
+    _variance = None # of a scan that was summed to a powder file
     @KwargChecker()
     def __init__(self, file=None,unitCell=None,forcePowder=False):
         self.fileType = 'DataFile'
@@ -618,6 +621,7 @@ class DataFile(object):
             fig = ax.get_figure()
 
         
+        checkSteps(self,self.counts,('monitor',)) # (A3 is not used)
         if applyCalibration:
             intensity=self.intensity/self.monitor.reshape(-1,1,1)#1.0/self.normalization
 
@@ -838,9 +842,34 @@ class DataFile(object):
         if self._counts is None:
             raw = readCounts(os.path.join(self.folder,self.fileName)).reshape(self.countShape)
             if self.hasBackground:
-                raw = raw - self.background
+                frames = self._backgroundFrames()
+                if self._backgroundScale is None or np.all(self._backgroundScale == 1):
+                    raw = raw - frames
+                else: # step by step: the scaled background is as large as the counts
+                    raw = raw.astype(float)
+                    for i in range(len(raw)):
+                        raw[i] -= self.backgroundSliced(i)
             self._counts = raw
         return self._counts.reshape(self.countShape)
+
+    @property
+    def rawCounts(self):
+        """The counts as they were counted, without the subtraction of a background."""
+        if not self.hasBackground:
+            return self.counts
+        return readCounts(os.path.join(self.folder,self.fileName)).reshape(self.countShape)
+
+    @property
+    def variance(self):
+        """Variance of the counts: that of what was counted, plus that of the background, scaled as the background is. The steps are taken as
+        independent, although they can share a background. Integration does not use it: its errors of subtracted data are as before."""
+        if not self.hasBackground:
+            return self.counts
+        if not self._variance is None:
+            return self._variance.reshape(self.countShape)
+        counts,background = self.counts,self.background # (a background in the file is read here)
+        scale = 1.0 if self._backgroundScale is None else np.reshape(self._backgroundScale,(-1,1,1))
+        return np.maximum(counts+background*(1+self._backgroundVariance*scale),0)
 
     def clearCache(self):
         """Release the cached counts (355 MB for a scan of 301 steps). They
@@ -857,9 +886,15 @@ class DataFile(object):
 
     @property
     def background(self):
+        return self.backgroundSliced(slice(None))
+
+    def _backgroundFrames(self):
+        """The background before it is scaled to the monitor of the steps (self._backgroundScale)."""
         if self._background is None:
             with hdf.File(os.path.join(self.folder,self.fileName),mode='r') as f:
                 bg = np.array(f.get(HDFCountsBG))
+                self._backgroundScale = f[HDFCountsBG].attrs.get('scale')
+                self._backgroundVariance = f[HDFCountsBG].attrs.get('variance',0.0)
             if self.backgroundType != 'powder':
                 if self.fileType == 'powder':
                     bg = bg.sum(axis=(0,1))
@@ -874,7 +909,10 @@ class DataFile(object):
 
     def backgroundSliced(self,sl):
         # Force full cache population via the property, then slice.
-        return self.background[sl]
+        frames = self._backgroundFrames()[sl]
+        if self._backgroundScale is None:
+            return frames
+        return frames*np.broadcast_to(np.reshape(self._backgroundScale,(-1,1,1)),self.countShape)[sl]
     
             
 
@@ -966,6 +1004,8 @@ class PowderDataFile(DataFile):
 
         if 'forcePowder' in kwargs:
             if kwargs['forcePowder']:
+                if self.hasBackground:
+                    self._variance = np.sum(self.variance,axis=(0,1))
                 self._counts = np.sum(self.counts,axis=(0,1))
                 self.countShape = (1,128,1152)
                 self.monitor = np.array([np.sum(self.monitor)])

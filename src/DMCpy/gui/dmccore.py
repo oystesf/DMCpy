@@ -350,6 +350,21 @@ def qRange(twoTheta, Ki):
             2.0 * Ki * np.sin(np.deg2rad(tth.max()) / 2.0))
 
 
+#: The radius of the detector that loadDataFile gives a file (a literal there, not a name).
+DEFAULT_RADIUS = 0.8
+
+
+def defaultTwoTheta():
+    """The two theta of the pixels of a detector at position 0, as DMCpy's own
+    DataFile sets them (its twoThetaPosition setter is run on a stand-in), for the
+    planner without any file: what a file would have, shifted by its position."""
+    import types
+    from DMCpy import DataFile
+    stand = types.SimpleNamespace(A3=np.zeros(1), countShape=(1, 1, 1), _twoThetaOffset=0.0)
+    DataFile.DataFile.twoThetaPosition.fset(stand, None)
+    return np.asarray(stand.twoTheta, dtype=float)
+
+
 def reachableReflections(sample, Ki, qMin, qMax, radius=0.8, hklMax=(4, 4, 8),
                          a3Branch=0.0, zMax=0.1024):
     """Every HKL whose |Q| is on the reachable shell, with the A3 that reaches it.

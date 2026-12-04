@@ -287,14 +287,16 @@ def converterToA3A4Z(Qx,Qy,Qz, Ki,Kf,A3Off=0.0,A4Sign=1,radius=0.8): # pragma: n
     ki = Ki
     kf = Kf
     
-    cos2t =(ki**2 + kf**2 - q**2) / (2. * np.abs(ki) * np.abs(kf))
-    
+    # kf goes up by the angle nu to the height Qz, and only its part in the plane takes part in the triangle of the angles
+    kfPlane = kf*np.sqrt(1.0-(Qz/kf)**2)
+    cos2t =(ki**2 + kfPlane**2 - q**2) / (2. * np.abs(ki) * np.abs(kfPlane))
+
     A4 = ss*arccosd(cos2t)
-    theta = calcTheta(ki, kf, A4)
+    theta = calcTheta(ki, kfPlane, A4)
 
     A3 = -om + np.sign(A4Sign)*ss*theta + A3Off
 
     ## Out of plane part:
-    z = np.arctan2(Qz,np.linalg.norm([Qx,Qy],axis=0))*radius
+    z = radius*Qz/np.abs(kfPlane)
 
     return A3,np.sign(A4Sign)*A4,z

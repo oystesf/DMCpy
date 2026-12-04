@@ -264,11 +264,12 @@ def test_a_background_in_memory_is_subtracted_and_the_cache_follows():
     fresh = quiet(DataFile.loadDataFile, dataFile())
     ds = DataSet.DataSet([fresh])
     before = float(fresh.counts.sum())
-    expected = fresh.counts[0:10].mean(axis=0) / fresh.monitor[0:10].mean() * fresh.monitor[0]
+    rate = fresh.counts[0:10].mean(axis=0) / fresh.monitor[0:10].mean()
+    monitor = np.asarray(fresh.monitor, dtype=float)
     ds.subtractBkgRange(0, 10)
     after = fresh.counts
     assert after.shape == fresh.countShape
-    assert abs(float(after.sum()) - (before - len(fresh) * float(expected.sum()))) < 1e-6 * before
+    assert abs(float(after.sum()) - (before - monitor.sum() * float(rate.sum()))) < 1e-6 * before
     assert close(fresh.countsSliced(slice(5, 7)), after[5:7])
 
 

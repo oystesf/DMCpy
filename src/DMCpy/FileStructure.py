@@ -242,3 +242,16 @@ def shallowRead(files,parameters):
         values.append(vals)
 
     return values
+
+
+def checkSteps(df,counts,names=('A3','monitor')):
+    """Raise an error if A3 or the monitor of a scan has fewer values than the counts have steps. More values (an aborted scan
+    can hold a monitor value more than counts) are cut to the steps, with a warning."""
+    if str(getattr(df,'fileType','')).lower() != 'singlecrystal':
+        return
+    for name in names:
+        if np.size(getattr(df,name)) > len(counts):
+            warnings.warn('{}: {} has {} values for {} steps; the first {} are used.'.format(getattr(df,'fileName',''),name,np.size(getattr(df,name)),len(counts),len(counts)))
+            setattr(df,name,np.asarray(getattr(df,name))[:len(counts)])
+        if np.size(getattr(df,name)) != len(counts):
+            raise ValueError('{}: there are counts of {} steps, but {} has {} value(s).'.format(getattr(df,'fileName',''),len(counts),name,np.size(getattr(df,name))))

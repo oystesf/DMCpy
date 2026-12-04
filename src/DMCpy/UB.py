@@ -1214,8 +1214,8 @@ def indexPeaks(ub, peaks, tolerance=0.1, centring='P', propagation=None):
     vectors = propagationVectors(propagation)
     indexed = 0
     for peak in peaks:
-        if peak.get('status') == 'rejected':
-            continue
+        if peak.get('status') == 'rejected' or (peak.get('state') and not peak.get('clicked')):
+            continue          # rows of predict/measure keep the index they were predicted with
         q = np.asarray(peak['q'], dtype=float)
         fractional = inverse @ q
         peak['hkl'] = None
@@ -1595,3 +1595,123 @@ def applyToDataSet(ds, result, p1=None, p2=None):
         sample.ROT = rot
     if p1 is not None and p2 is not None:
         ds.setProjectionVectors(p1, p2, p3=None)
+
+
+# ---------------------------------------------------------------------------
+# Predict from the UB, then look where the predicted peaks really are
+# ---------------------------------------------------------------------------
+
+def binVolume(ds, propagation=None, step=0.03, steps=20):
+    """The volume `findPeaks` searches: the data binned in Q (sample frame, 1/AA), with the voxel `searchVoxel` gives when there is a propagation vector.
+
+    Returns:
+
+        - intensity (array), centres (three 1D arrays of bin centres), voxel (float)
+    """
+    voxel = float(step)
+    if propagation is not None:
+        voxel = min(voxel, searchVoxel(np.ravel(ds[0].sample.unitCell), propagation, largest=step))
+    intensity, bins, _errors = ds.binData3D(voxel, voxel, voxel, rlu=False, steps=steps)
+    centres = []
+    for axis, edges in enumerate(bins):
+        edges = np.asarray(edges)
+        line = edges[(slice(None),) + (0,) * (edges.ndim - 1)] if edges.ndim == 1 else \
+            np.moveaxis(edges, axis, 0).reshape(edges.shape[axis], -1)[:, 0]
+        centres.append(0.5 * (line[:-1] + line[1:]))
+    return intensity, centres, voxel
+
+
+def measurePositions(intensity, centres, predicted, radius, minSN=6.0, minFraction=0.5, rings=None,
+                     ringTolerance=0.05):
+    """Where is the peak that is predicted at each position? Only the voxels in a sphere of `radius` (1/AA) round the prediction are used, and a shell from `radius` to 1.5 `radius` gives the background.
+
+    Background and noise: mean of the shell, and the larger of 1.4826 x MAD and the standard deviation of the shell (never less
+    than the noise of the whole volume, top 1 % left out), without the voxels near another
+    prediction. Where two predictions are closer than `radius`, each takes the
+    voxels that are nearer to itself. Signal to noise: the largest 3x3x3 box
+    mean above background in the sphere, over sigma/sqrt(27). Centre: the
+    centre of mass of the excess over background, in the voxels above
+    max(sigma, a quarter of the largest excess) -- the same centre of mass
+    PANTHER takes in `peak_centre_3d`, with the noise cut away.
+
+    Found: signal to noise at least `minSN`, at least two voxels carrying the
+    centre, the centre within 0.9 `radius` of the prediction, the top of the
+    peak more than a voxel inside the sphere and from the plane between two predictions, and at least
+    `minFraction` of the sphere measured. Otherwise the reason is 'no data
+    here', 'too weak', 'at the edge' or 'on a powder line' (`rings`, a list
+    from `powderRings`, when given).
+
+    Returns:
+
+        - list of dicts, one per prediction: found, reason, q (centre, or the prediction), snr,
+          distance (1/AA), intensity (sum of the excess), voxels (measured in the sphere)
+    """
+    from scipy.ndimage import uniform_filter
+    field = np.asarray(intensity, dtype=float)
+    predicted = np.asarray(predicted, dtype=float).reshape(-1, 3)
+    finite = field[np.isfinite(field)]
+    globalSigma = 0.0
+    if finite.size:
+        # the spread of the voxels without the top 1 %: with mostly zero voxels the MAD is 0 and this is the counting noise
+        globalSigma = max(1.4826 * float(np.median(np.abs(finite - np.median(finite)))),
+                          float(np.std(finite[finite <= np.percentile(finite, 99)])))
+    cellVolume = float(np.prod([np.median(np.diff(c)) for c in centres]))
+    sphere = 4.0 / 3.0 * np.pi * radius ** 3 / cellVolume
+    reach = 1.5 * radius
+    answers = []
+    for number, p in enumerate(predicted):
+        answer = {'found': False, 'reason': '', 'q': [float(v) for v in p], 'snr': None, 'distance': None,
+                  'intensity': None, 'voxels': 0}
+        answers.append(answer)
+        if rings and ringAt(float(np.linalg.norm(p)), rings, ringTolerance):
+            answer['reason'] = 'on a powder line'
+            continue
+        window = [slice(np.searchsorted(c, x - reach), np.searchsorted(c, x + reach, side='right'))
+                  for c, x in zip(centres, p)]
+        if any(s.stop <= s.start for s in window):
+            answer['reason'] = 'no data here'
+            continue
+        sub = field[tuple(window)]
+        X = np.stack(np.meshgrid(*[c[s] for c, s in zip(centres, window)], indexing='ij'), axis=-1)
+        own = np.linalg.norm(X - p, axis=-1)
+        other = np.full(own.shape, np.inf)
+        neighbours = [j for j in np.flatnonzero(np.linalg.norm(predicted - p, axis=1) < 2.5 * radius) if j != number]
+        for j in neighbours:
+            other = np.minimum(other, np.linalg.norm(X - predicted[j], axis=-1))
+        good = np.isfinite(sub)
+        mine = (own <= radius) & (own <= other)
+        shell = (own > radius) & (own <= reach) & (other > radius) & good
+        answer['voxels'] = int((mine & good).sum())
+        if answer['voxels'] < max(4.0, minFraction * sphere) or shell.sum() < 10:
+            answer['reason'] = 'no data here'
+            continue
+        background = float(np.mean(sub[shell]))     # not the median: with mostly zero voxels that is 0 and the mean is not
+        shellSigma = 1.4826 * float(np.median(np.abs(sub[shell] - np.median(sub[shell]))))
+        # sparse data: more than half the voxels are 0, the MAD is 0, and the spread of the shell is the counting noise
+        sigma = max(shellSigma, globalSigma, float(np.std(sub[shell])), 1e-12)
+        excess = np.where(good & mine, sub - background, 0.0)      # nothing from outside this prediction's own voxels
+        smooth = np.where(mine & good, uniform_filter(excess, size=3, mode='constant'), -np.inf)
+        peak = float(smooth.max())
+        answer['snr'] = peak * np.sqrt(27.0) / sigma
+        top = np.linalg.norm(X[np.unravel_index(np.argmax(smooth), smooth.shape)] - p)
+        where = X[np.unravel_index(np.argmax(np.where(mine & good, excess, -np.inf)), excess.shape)]
+        # distance of the strongest voxel from the plane half way to the nearest other prediction
+        plane = min([(np.linalg.norm(where - predicted[j]) ** 2 - np.linalg.norm(where - p) ** 2)
+                     / (2.0 * np.linalg.norm(predicted[j] - p))
+                     for j in neighbours] + [np.inf])
+        answer['intensity'] = float(excess[mine & good].sum())
+        cut = max(sigma, 0.25 * float(excess[mine & good].max()))
+        weights = np.where(mine & good & (excess > cut), excess, 0.0)
+        if (weights > 0).sum() < 2 or answer['snr'] < minSN:
+            answer['reason'] = 'too weak'
+            continue
+        centre = (X * weights[..., None]).sum(axis=(0, 1, 2)) / weights.sum()
+        answer['distance'] = float(np.linalg.norm(centre - p))
+        # the tail of a strong neighbour rises towards the edge of the sphere or the plane between two predictions
+        voxel = cellVolume ** (1.0 / 3.0)
+        if answer['distance'] > 0.9 * radius or top > radius - voxel or plane < voxel:
+            answer['reason'] = 'at the edge'
+            continue
+        answer['q'] = [float(v) for v in centre]
+        answer['found'] = True
+    return answers

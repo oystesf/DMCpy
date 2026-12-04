@@ -5,13 +5,48 @@ import pickle as pickle
 import matplotlib.pyplot as plt
 import pandas as pd
 import shutil
-import os, copy
+import os, copy, functools
 import json, os, time
 from DMCpy import DataFile, _tools, Viewer3D, RLUAxes, TasUBlibDEG, _numba
-from DMCpy.FileStructure import shallowRead, HDFCountsBG, HDFTranslation
+from DMCpy.FileStructure import shallowRead, HDFCountsBG, HDFTranslation, checkSteps
 from DMCpy._tools import gauss, gauss_fit
 import warnings
 import DMCpy
+
+def _lacksCalibration(df):
+    """True if pixels of the data file have no calibration value (NaN). A calibration that does not fit the detector has none to look at: False."""
+    values = np.asarray(df.normalization)
+    pixels = df.countShape[1]*df.countShape[2]
+    if values.dtype.kind not in 'fiu' or values.size % pixels != 0:
+        return False
+    return bool(np.any(np.isnan(values.reshape(-1,pixels)[0])))
+
+
+def _countedErrors(method):
+    """The errors (third result) of a data set with a subtracted background are those of what was counted: the method is done once more with the
+    variance in the place of the counts."""
+    @functools.wraps(method)
+    def withErrors(self,*args,**kwargs):
+        result = method(self,*args,**kwargs)
+        if np.any([getattr(df,"hasBackground",False) for df in self]):
+            result = (*result[:2],method(self._variances(),*args,**kwargs)[2],*result[3:])
+        return result
+    return withErrors
+
+def _keepPixels(known,*arrays):
+    """Keep the pixels that are known in every array, in place and a piece at a time, so that the arrays are not held twice. The shortened arrays."""
+    piece,kept = 2**18,0
+    # (an array that another array lies behind is not changed)
+    arrays = [x if x.flags.writeable and x.flags.c_contiguous and not isinstance(x.base,np.ndarray) else np.array(x) for x in arrays]
+    for start in range(0,len(known),piece):
+        part = known[start:start+piece]
+        n = int(np.count_nonzero(part))
+        if kept+n>0 and not (kept==start and n==len(part)):
+            for x in arrays:
+                x[kept:kept+n] = x[start:start+piece][part]
+        kept += n
+    return [x[:kept] for x in arrays]
+
 
 class DataSet(object):
     def __init__(self, dataFiles=None,unitCell=None,forcePowder=False,**kwargs):
@@ -159,6 +194,11 @@ class DataSet(object):
             - Normalized Intensity Error
             - Total Monitor
         """
+        return self._sumDetector(twoThetaBins=twoThetaBins,applyCalibration=applyCalibration,correctedTwoTheta=correctedTwoTheta,dTheta=dTheta)[:4]
+
+    @_countedErrors
+    def _sumDetector(self,twoThetaBins=None,applyCalibration=True,correctedTwoTheta=True,dTheta=0.125):
+        """What sumDetector returns and, fifth, which of the bins hold a pixel with a calibration value (None if no pixel is left out)"""
 
         if correctedTwoTheta: 
             twoTheta = np.concatenate([df.correctedTwoTheta[np.logical_not(df.mask)] for df in self],axis=0)
@@ -187,15 +227,38 @@ class DataSet(object):
             monitorRepeated = np.concatenate([np.repeat(np.repeat(df.monitor[:,np.newaxis,np.newaxis],df.countShape[-2],axis=1),df.countShape[-1],axis=2)[np.logical_not(df.mask)] for df in self])
             
         counts = np.concatenate([df.counts[np.logical_not(df.mask)] for df in self])
-        
+        hasData,onlyLeftOut = None,False
+
         summedRawIntensity, _ = np.histogram(twoTheta,bins=twoThetaBins,weights=counts)
 
         if applyCalibration:
             normalization = np.concatenate([np.repeat(df.normalization,df.countShape[0],axis=0)[np.logical_not(df.mask)] for df in self])
             summedMonitor, _ = np.histogram(twoTheta,bins=twoThetaBins,weights=monitorRepeated*normalization)
+            if np.any([_lacksCalibration(df) for df in self]):
+                # a pixel without a calibration value is left out
+                known = np.logical_not(np.isnan(normalization))
+                if not np.all(known): # (the pixels without a value can all be masked)
+                    leftOut, _ = np.histogram(twoTheta[np.logical_not(known)],bins=twoThetaBins)
+                    twoTheta,counts,monitorRepeated,normalization = _keepPixels(known,twoTheta,counts,monitorRepeated,normalization)
+                    knownPixels, _ = np.histogram(twoTheta,bins=twoThetaBins)
+                    if np.any(knownPixels): # (with no pixel with a value in the bins everything is as it is without this)
+                        summedRawIntensity, _ = np.histogram(twoTheta,bins=twoThetaBins,weights=counts)
+                        summedMonitor, _ = np.histogram(twoTheta,bins=twoThetaBins,weights=monitorRepeated*normalization)
+                        hasData = knownPixels>0
+                    elif np.any(leftOut):
+                        onlyLeftOut = True
         else:
             summedMonitor, _ = np.histogram(twoTheta,bins=twoThetaBins,weights=monitorRepeated)
         
+        if not hasData is None:
+            # from the first to the last bin that holds a pixel with a value; a bin between them that holds none has no data
+            first,last = np.flatnonzero(hasData)[[0,-1]]
+            if np.any(summedMonitor[first:last+1]==0):
+                warnings.warn('There are empty bins in the middle of the data! Please overlap these with additional detector settings or prepare to deal with 0 values.')
+            hasData,summedRawIntensity = hasData[first:last+1],summedRawIntensity[first:last+1]
+            summedMonitor = np.where(hasData,summedMonitor[first:last+1],np.nan)
+            return twoThetaBins[first:last+2],np.divide(summedRawIntensity,summedMonitor),np.sqrt(summedRawIntensity)/summedMonitor,summedMonitor,hasData
+
         #inserted, _  = np.histogram(twoTheta[np.logical_not(self.mask)],bins=twoThetaBins)
         
         ## Check the population of intensity. Empty bins can be in three places: start edge, end edge, and in the middle.
@@ -225,10 +288,14 @@ class DataSet(object):
             emptyStartBins = 0
             emptyEndBins = -1
 
+        if onlyLeftOut and len(summedMonitor)+emptyEndBins<=emptyStartBins:
+            emptyStartBins,emptyEndBins = 0,-1 # only pixels without a value: no data, where there would be nothing at all
+            summedMonitor = np.full(len(summedMonitor),np.nan)
+
         normalizedIntensity = np.divide(summedRawIntensity[emptyStartBins:emptyEndBins],summedMonitor[emptyStartBins:emptyEndBins])
         normalizedIntensityError =  np.sqrt(summedRawIntensity[emptyStartBins:emptyEndBins])/summedMonitor[emptyStartBins:emptyEndBins]
 
-        return twoThetaBins[emptyStartBins:emptyEndBins], normalizedIntensity, normalizedIntensityError,summedMonitor[emptyStartBins:emptyEndBins]
+        return twoThetaBins[emptyStartBins:emptyEndBins], normalizedIntensity, normalizedIntensityError,summedMonitor[emptyStartBins:emptyEndBins],None
     
 
     @_tools.KwargChecker(function=plt.errorbar,include=_tools.MPLKwargs)
@@ -342,6 +409,14 @@ class DataSet(object):
 
         return Viewer3D.Viewer3D(Data,bins,axis=axis, ax=axes, grid=grid, log=log, outputFunction=outputFunction, cmap=cmap)
     
+    def _variances(self):
+        """The data set with the variance of the counts in the place of the counts."""
+        ds = copy.copy(self)
+        ds.dataFiles = [copy.copy(df) for df in self]
+        for df,original in zip(ds.dataFiles,self):
+            df._counts,df.hasBackground = original.variance,False
+        return ds
+
     def clearCache(self):
         """Release the cached counts of every file (see DataFile.clearCache)."""
         for df in self:
@@ -363,6 +438,7 @@ class DataSet(object):
         edges = [bins[0][:,0,0],bins[1][0,:,0],bins[2][0,0,:]]
         returndata = None
         for df in self:
+            checkSteps(df,df.counts)
             if steps is None:
                 steps = len(df)
             P = df.countShape[1]*df.countShape[2]
@@ -392,6 +468,7 @@ class DataSet(object):
         errors[NaNs]=np.nan
         return intensities,bins,errors
 
+    @_countedErrors
     def binData3D(self,dqx,dqy,dqz,rlu=True,raw=False,steps=10):
         """
         Bin scattering data in equi-sized bins.
@@ -437,8 +514,8 @@ class DataSet(object):
                 steps = len(df)
             
             stepsTaken = 0
+            checkSteps(df,df.counts)
 
-                
             for idx in _tools.arange(0,len(df),steps):
                 q = df.q[idx[0]:idx[1]]
                 if raw:
@@ -529,6 +606,7 @@ class DataSet(object):
         ax.get_figure().tight_layout()
         return hkl,I,err,ax
 
+    @_countedErrors
     def cut1D(self,P1,P2,rlu=True,stepSize=0.01,width=0.05,widthZ=0.05,raw=False,optimize=True,steps=None):
         """Cut data from P1 to P2 in steps of stepSize [1/AA] width a cylindrical width [1/AA]
         Args:
@@ -551,6 +629,7 @@ class DataSet(object):
         """
         returndata = None
         for df in self:
+            checkSteps(df,df.counts)
             if rlu:
                 QStart = df.sample.calculateHKLToQxQyQz(*P1)
                 QStop  = df.sample.calculateHKLToQxQyQz(*P2)
@@ -580,12 +659,18 @@ class DataSet(object):
             u *= 1.0/np.linalg.norm(u)
             v = np.cross(direction,u)
 
+            unknown = not raw and _lacksCalibration(df)
+            P = df.countShape[1]*df.countShape[2]
+            if unknown: # a pixel without a calibration value is left out
+                unknownPixels = np.isnan(np.asarray(df.normalization,dtype=float).reshape(-1,P)[0])
             if steps is None:
                 steps = len(df)
             for idx in _tools.arange(0,len(df),steps):
                 print(df.fileName,'from',idx[0],'to',idx[-1])
                 nA3Chunk = idx[1]-idx[0]
-                P = df.countShape[1]*df.countShape[2]
+                mask = df.mask[idx[0]:idx[1]].reshape(nA3Chunk,P)
+                if unknown:
+                    mask = np.logical_or(mask,unknownPixels)
                 if raw:
                     normFlat = np.ones(P)
                 else:
@@ -601,7 +686,7 @@ class DataSet(object):
                     df.rotMat[:,:,idx[0]:idx[1]],
                     df.q_temp.reshape(3,-1),
                     df.counts[idx[0]:idx[1]].reshape(nA3Chunk,P),
-                    df.mask[idx[0]:idx[1]].reshape(nA3Chunk,P),
+                    mask,
                     df.monitor[idx[0]:idx[1]],
                     normFlat,
                     np.asarray(QStart,dtype=float).ravel(),direction,u,v,
@@ -882,7 +967,7 @@ class DataSet(object):
 
             sample.projectionVectors = np.array([sample.P1,sample.P2,sample.P3]).T
             
-            sample.projectionB = np.diag(np.linalg.norm(np.dot(sample.projectionVectors.T,sample.B),axis=1))
+            sample.projectionB = np.diag(np.linalg.norm(np.dot(sample.B,sample.projectionVectors),axis=0))
             sample.UB = np.dot(sample.ROT.T,np.dot(sample.projectionB,np.linalg.inv(sample.projectionVectors)))
             
             sample.peakUsedForAlignment = peakUsedForAlignment
@@ -1068,7 +1153,7 @@ class DataSet(object):
 
             sample.projectionVectors = np.array([sample.P1,sample.P2,sample.P3]).T
             
-            sample.projectionB = np.diag(np.linalg.norm(np.dot(sample.projectionVectors.T,sample.B),axis=1))
+            sample.projectionB = np.diag(np.linalg.norm(np.dot(sample.B,sample.projectionVectors),axis=0))
             sample.UB = np.dot(sample.ROT.T,np.dot(sample.projectionB,np.linalg.inv(sample.projectionVectors)))
             
             sample.peakUsedForAlignment = peakUsedForAlignment 
@@ -1112,14 +1197,14 @@ class DataSet(object):
         scatteringNormal = np.cross(planeVector1,planeVector2) 
         scatteringNormal = _tools.LengthOrder(scatteringNormal)
 
-        # 2. Find vector to rotate around from coordinates and scatteringNormal
-        rotationVector = np.cross(scatteringNormal,coordinates)
+        # 2. Find vector to rotate around from coordinates and the vertical of the instrument
+        rotationVector = np.cross([0.0,0.0,1.0],coordinates)
         rotationVector*=1.0/np.linalg.norm(rotationVector)
 
         # 3. Find angle to rotate and rotation matrix
-        theta = np.round(np.arccos(np.linalg.norm(np.dot(scatteringNormal,coordinates))) - np.pi/2,5)
+        theta = -np.arcsin(coordinates[2]/np.linalg.norm(coordinates))
      
-        RotationToScatteringPlane = _tools.rotMatrix(rotationVector, np.radians(theta), deg=False)
+        RotationToScatteringPlane = _tools.rotMatrix(rotationVector, theta, deg=False)
         
         # 4. Rotated peak to the scattering plane
         foundPosition = np.einsum('ji,...j->...i',RotationToScatteringPlane,coordinates)
@@ -1156,7 +1241,7 @@ class DataSet(object):
 
             sample.projectionVectors = np.array([sample.P1,sample.P2,sample.P3]).T
             
-            sample.projectionB = np.diag(np.linalg.norm(np.dot(sample.projectionVectors.T,sample.B),axis=1))
+            sample.projectionB = np.diag(np.linalg.norm(np.dot(sample.B,sample.projectionVectors),axis=0))
             sample.UB = np.dot(sample.ROT.T,np.dot(sample.projectionB,np.linalg.inv(sample.projectionVectors)))
             
             sample.peakUsedForAlignment = peakUsedForAlignment 
@@ -1517,6 +1602,16 @@ class DataSet(object):
 
         return peakDic
 
+    def _checkNewFiles(self,saveToNewFile,files):
+        """Raise an error if a background would be saved to one of the files."""
+        if not saveToNewFile:
+            raise ValueError('A background is only saved to new files: give their name with saveToNewFile.')
+        root,ending = os.path.splitext(saveToNewFile)
+        paths = [os.path.abspath(os.path.join(df.folder,df.fileName)) for df in files]
+        for I,df in enumerate(self):
+            if os.path.abspath(os.path.join(df.folder,root+'_'+str(I)+ending)) in paths:
+                raise ValueError('The data are read from {}_{}{}: give another name with saveToNewFile.'.format(root,I,ending))
+
     def subtractBkgRange(self,bkgStart,bkgEnd,saveToFile=False, saveToNewFile = False):
         """Function generate background as defined by a range of the first dataFile of the dataSet
 
@@ -1528,14 +1623,22 @@ class DataSet(object):
 
         Kwargs:
 
-            - saveToFile (bool): If True, save background to data file, else save in RAM (default False)
+            - saveToFile (bool): If True, save background to new data files, named by saveToNewFile, else save in RAM (default False)
 
-            - saveToNewFile (string) If provided, and saveToFile is True, save a new file with the background subtraction (default False)
+            - saveToNewFile (string): Name of the new files, needed if saveToFile is True; a number is added for every data file (default False)
 
         """
-        meanBG = self[0].counts[bkgStart:bkgEnd].mean(axis=0)/self[0].monitor[bkgStart:bkgEnd].mean(axis=0)
+        if saveToFile:
+            self._checkNewFiles(saveToNewFile,list(self))
+        for df in self: # an aborted scan can hold a monitor value more than counts
+            checkSteps(df,range(df.countShape[0]),('monitor',))
+        if len(self[0].monitor[bkgStart:bkgEnd]) == 0:
+            raise ValueError('The range {} to {} holds no step of the scan, which has {} steps.'.format(bkgStart,bkgEnd,len(self[0].monitor)))
+        meanBG = self[0].rawCounts[bkgStart:bkgEnd].mean(axis=0)/self[0].monitor[bkgStart:bkgEnd].mean(axis=0)
         for I,fg in enumerate(self):
             newBG = meanBG.reshape(128,1152)*fg.monitor[0]
+            scale = np.asarray(fg.monitor,dtype=float)/fg.monitor[0] # from the first step to the monitor of every step
+            variance = float(fg.monitor[0]/np.sum(self[0].monitor[bkgStart:bkgEnd]))
             if saveToFile:
                 filePath = os.path.join(fg.folder,fg.fileName)
                 if saveToNewFile:
@@ -1555,6 +1658,7 @@ class DataSet(object):
                     folder = '/'.join(HDFCountsBG.split('/')[:-1])
                     name = HDFCountsBG.split('/')[-1]
                     f[folder].create_dataset(name,data=newBG,compression=6)
+                    f[HDFCountsBG].attrs['scale'],f[HDFCountsBG].attrs['variance'] = scale,variance
 
                     folderType = '/'.join(HDFTranslation['backgroundType'].split('/')[:-1])
                     nameType = HDFTranslation['backgroundType'].split('/')[-1]
@@ -1567,6 +1671,7 @@ class DataSet(object):
                 fg._background = newBG
                 fg._counts = None  # invalidate cached bg-subtracted counts
 
+            fg._backgroundScale,fg._backgroundVariance = scale,variance
             fg.hasBackground = True
             fg.backgroundType = 'powder'
             # or should it be multiplied with the correct monitor of the fg for all frames??? Is fg.counts divided per monitor?
@@ -1583,14 +1688,22 @@ class DataSet(object):
 
         Kwargs:
 
-            - saveToFile (bool): If True, save background to data file, else save in RAM (default False)
+            - saveToFile (bool): If True, save background to new data files, named by saveToNewFile, else save in RAM (default False)
 
-            - saveToNewFile (string) If provided, and saveToFile is True, save a new file with the background subtraction (default False)
+            - saveToNewFile (string): Name of the new files, needed if saveToFile is True; a number is added for every data file (default False)
             
         """
         
+        if saveToFile:
+            self._checkNewFiles(saveToNewFile,[*self,*dsBG])
+        if len(dsBG) < len(self):
+            raise ValueError('There are {} data files but only {} background files.'.format(len(self),len(dsBG)))
         for I,(fg,bg) in enumerate(zip(self,dsBG)):
-            newBG = bg.counts
+            newBG = bg.rawCounts
+            for df in (fg,bg): # an aborted scan can hold a monitor value more than counts
+                checkSteps(df,range(df.countShape[0]),('monitor',))
+            scale = np.asarray(fg.monitor,dtype=float)/bg.monitor
+            variance = 1.0
             if saveToFile:
                 filePath = os.path.join(fg.folder,fg.fileName)
                 if saveToNewFile:
@@ -1610,6 +1723,7 @@ class DataSet(object):
                     folder = '/'.join(HDFCountsBG.split('/')[:-1])
                     name = HDFCountsBG.split('/')[-1]
                     f[folder].create_dataset(name,data=newBG,compression=6)
+                    f[HDFCountsBG].attrs['scale'],f[HDFCountsBG].attrs['variance'] = scale,variance
 
                     folderType = '/'.join(HDFTranslation['backgroundType'].split('/')[:-1])
                     nameType = HDFTranslation['backgroundType'].split('/')[-1]
@@ -1622,6 +1736,7 @@ class DataSet(object):
                 fg._background = newBG
                 fg._counts = None  # invalidate cached bg-subtracted counts
 
+            fg._backgroundScale,fg._backgroundVariance = scale,variance
             fg.hasBackground = True
             fg.backgroundType = 'singleCrystal'
                   
@@ -1698,12 +1813,12 @@ class DataSet(object):
         if useMask is True:
             self.generateMask(maxAngle=maxAngle,replace=False)
 
-        bins,intensity,err,monitor = self.sumDetector(bins,applyCalibration=applyCalibration,correctedTwoTheta=correctedTwoTheta)
+        bins,intensity,err,monitor,hasData = self._sumDetector(bins,applyCalibration=applyCalibration,correctedTwoTheta=correctedTwoTheta)
         
         bins = bins + twoThetaOffset
         
         # find mean monitor
-        meanMonitor = np.median(monitor)
+        meanMonitor = np.median(monitor if hasData is None else monitor[hasData])
 
         # rescale intensity and err
         if hourNormalization is False:
@@ -1909,12 +2024,12 @@ class DataSet(object):
         if useMask is True:
             self.generateMask(maxAngle=maxAngle,replace=False)
 
-        bins,intensity,err,monitor = self.sumDetector(bins,applyCalibration=applyCalibration,correctedTwoTheta=correctedTwoTheta)
+        bins,intensity,err,monitor,hasData = self._sumDetector(bins,applyCalibration=applyCalibration,correctedTwoTheta=correctedTwoTheta)
  
         bins = bins + twoThetaOffset
         
         # find mean monitor
-        meanMonitor = np.median(monitor)
+        meanMonitor = np.median(monitor if hasData is None else monitor[hasData])
         intensity[np.isnan(intensity)] = -1
         
         # rescale intensity and err
@@ -2051,7 +2166,7 @@ class DataSet(object):
         Args:
             - points (list): List of three points within the wanted plane. X is parallel to point 2 - point 1 (p1, p2, p3 = points)
 
-            - width (float): Total width of QPlane in units of 1/AA or rlu depending on the rlu flag
+            - width (float): Total width of QPlane in units of 1/AA, also when rlu is True (rlu only changes how the points are read)
         
         Kwargs:
         
@@ -2117,6 +2232,10 @@ class DataSet(object):
             stepsTaken = 0
             
             totalRotMatDF = totalRotMat
+            checkSteps(df,df.counts)
+            unknown = _lacksCalibration(df)
+            if unknown:
+                unknownPixels = np.isnan(np.asarray(df.normalization,dtype=float).reshape(-1,df.countShape[1]*df.countShape[2])[0])
             
             for idx in _tools.arange(0,len(df),steps):
                 
@@ -2124,6 +2243,11 @@ class DataSet(object):
                 chunkShape = mask.shape  # (nA3_chunk, nZ, nTwoTheta)
                 nA3Chunk = chunkShape[0]
                 P = chunkShape[1]*chunkShape[2]
+                mask = mask.reshape(nA3Chunk,P)
+                if unknown: # a pixel without a calibration value is left out
+                    knownMask = np.logical_or(mask,unknownPixels)
+                else:
+                    knownMask = mask
 
                 # Fused rotate + band filter + weight gather.
                 #
@@ -2144,19 +2268,32 @@ class DataSet(object):
                     combinedRotMat,
                     df.q_temp.reshape(3,-1),
                     df.counts[idx[0]:idx[1]].reshape(nA3Chunk,P),
-                    mask.reshape(nA3Chunk,P),
+                    knownMask,
                     df.monitor[idx[0]:idx[1]],
                     df.normalization.ravel(),
                     translation, width,
                 )
                 print(df.fileName,'from',idx[0],'to',idx[-1])
-                if qx.size == 0:
+                parts = [(qx,qy)]
+                if unknown and (autoBins or qx.size == 0):
+                    # the pixels that were left out count for the automatic bins, and for whether there is anything here at all
+                    parts.append(_numba.rotateFilterGather(
+                        combinedRotMat,
+                        df.q_temp.reshape(3,-1),
+                        df.counts[idx[0]:idx[1]].reshape(nA3Chunk,P),
+                        np.logical_or(mask,np.logical_not(unknownPixels)),
+                        df.monitor[idx[0]:idx[1]],
+                        df.normalization.ravel(),
+                        translation, width,
+                    )[:2])
+                parts = [x for x in parts if x[0].size != 0]
+                if len(parts) == 0:
                     print('Empty slices. Continuing...')
                     continue
                 if autoBins:
 
-                    xMin,xMax = qx.min(), qx.max()
-                    yMin,yMax = qy.min(), qy.max()
+                    xMin,xMax = min(x[0].min() for x in parts), max(x[0].max() for x in parts)
+                    yMin,yMax = min(x[1].min() for x in parts), max(x[1].max() for x in parts)
                     if bins is None: # initial calculation of bins
                         xBins = np.arange(xMin-0.51*dQx,xMax+0.51*dQx,dQx)
                         yBins = np.arange(yMin-0.51*dQy,yMax+0.51*dQy,dQy)
@@ -2217,7 +2354,7 @@ class DataSet(object):
 
         Args:
             - points (list): List of three points within the wanted plane. X is parallel to point 2 - point 1 (p1, p2, p3 = points)
-            - width (float): Total width of QPlane in units of 1/AA or rlu depending on the rlu flag
+            - width (float): Total width of QPlane in units of 1/AA, also when rlu is True
         
         Kwargs:
         
@@ -2293,6 +2430,9 @@ class DataSet(object):
                 ax.set_ylabel('Qy [1/AA]')    
         
         ax.intensity,ax.monitorCount,ax.Normalization,ax.NormCount, = returndata
+        ax.variance = ax.intensity
+        if np.any([getattr(df,"hasBackground",False) for df in self]):
+            ax.variance = self._variances().cutQPlane(points=points,sample=sample,width=width,dQx=dQx,dQy=dQy,xBins=xBins,yBins=yBins,rlu=rlu,steps=steps)[0][0]
 
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -2377,7 +2517,7 @@ class DataSet(object):
                 warnings.simplefilter("ignore")
                 Int = np.divide(intensity*NormCount,Normalization*monitorCount)
                 Int[np.isnan(Int)] = -1
-                Int_err = np.divide(np.sqrt(intensity)*NormCount,Normalization*monitorCount)
+                Int_err = np.divide(np.sqrt(ax.variance)*NormCount,Normalization*monitorCount)
                 Int_err[np.isnan(Int_err)] = -1
             dataToPandas = {'Qx':QxCenter.flatten(),'Qy':QyCenter.flatten(),'Qz':QzCenter.flatten(),'H':H.flatten(),'K':K.flatten(),'L':L.flatten(), 'Intensity':intensity.flatten(), 'Monitor':monitorCount.flatten(),
                             'Normalization':Normalization.flatten(),'BinCounts':NormCount.flatten(),'Int':Int.flatten(),'Int_err':Int_err.flatten()}

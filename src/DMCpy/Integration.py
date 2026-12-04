@@ -71,7 +71,8 @@ A result is a dict:
                           (degrees) and chi2 of the fit
 
 Errors assume C are counts. After a background subtraction on the DataFile
-they are not, and sigma is then too small.
+they are not, and sigma is then too small (the cuts, sums and volumes of
+DataSet have the errors of what was counted).
 
 Nothing here depends on Qt.
 """
@@ -79,6 +80,7 @@ import os
 import warnings
 import numpy as np
 from DMCpy import UB
+from DMCpy.FileStructure import checkSteps
 
 #: Radii (1/AA) of the region round a reflection, and the outer edge of the
 #: background shell in units of them.
@@ -145,6 +147,7 @@ def _efficiency(df, shape, solidAngle):
 def _scanData(df, solidAngle):
     """Counts, monitor, efficiency and mask of a scan, as `_Cut` takes them."""
     counts = np.asarray(df.counts)
+    checkSteps(df, counts)
     return {'counts': counts, 'monitor': np.asarray(df.monitor, dtype=float).reshape(-1),
             'normalization': _efficiency(df, counts.shape[-2:], solidAngle),
             'mask': np.asarray(df.mask, dtype=bool).reshape(counts.shape)}
@@ -656,7 +659,7 @@ def _reaches(cut, centre, half, level, axis):
 def integrate(ds, ub, hkls, method='intArea', radial=RADIAL, transverse=TRANSVERSE, vertical=VERTICAL,
               shell=SHELL, background=BACKGROUND, a3Width=None, twoThetaWidth=None, zWidth=None,
               centring='P', ringTolerance=0.05, chi2Limit=CHI2_LIMIT, solidAngle=True, stitch=True,
-              reference=None, narrow=True, a3Widths=None):
+              reference=None, narrow=True, a3Widths=None, centres=None):
     """Integrated intensity of every reflection of `hkls` in every file of `ds` in which it crosses the Ewald sphere on the detector.
 
     Args:
@@ -712,6 +715,11 @@ def integrate(ds, ub, hkls, method='intArea', radial=RADIAL, transverse=TRANSVER
           carries 'narrowed'. Not for 'ellipsoid'. (default True)
         - a3Widths (dict): {hkl: half-width in degrees} for single
           reflections, instead of the half-width the radii give (default None)
+        - centres (dict): {hkl: (A3 in degrees, angle in the plane in degrees,
+          height on the detector in m)}, the centre of the region of single
+          reflections set by hand, for data that show a reflection where it
+          is not predicted; None for a part keeps the predicted one. The
+          result carries 'centreByHand'. Not for 'ellipsoid'. (default None)
 
     Returns:
 
@@ -729,6 +737,7 @@ def integrate(ds, ub, hkls, method='intArea', radial=RADIAL, transverse=TRANSVER
     lattice = {}
     results = []
     for index, df in enumerate(ds):
+        checkSteps(df, df.counts)
         geo = _geometry(df)
         if geo['k'] not in lattice:
             others = [hkl for hkl, _q in UB.allowedReflections(ub, 2.0 * geo['k'], centring, most=10 ** 6)] + hkls
@@ -782,6 +791,13 @@ def integrate(ds, ub, hkls, method='intArea', radial=RADIAL, transverse=TRANSVER
                 own = dict((_key(h), w) for h, w in (a3Widths or {}).items()).get(_key(hkl))
                 if own is not None:
                     halfA3 = float(own)
+                hand = dict((_key(h), c) for h, c in (centres or {}).items()).get(_key(hkl))
+                if hand is not None:
+                    before = np.array([place['a3'], place['gamma'], height])
+                    place = dict(place, **dict((name, float(v) if name == 'a3' else np.deg2rad(float(v)))
+                                               for name, v in zip(('a3', 'gamma'), hand[:2]) if v is not None))
+                    height = height if hand[2] is None else float(hand[2])
+                    offsets = offsets - (np.array([place['a3'], place['gamma'], height]) - before)[:, None]
                 distance = np.linalg.norm(apart, axis=1)
                 blocked, narrowed = set(), False
                 if narrow:
@@ -837,6 +853,7 @@ def integrate(ds, ub, hkls, method='intArea', radial=RADIAL, transverse=TRANSVER
                 inBackground = (np.abs(offsets[0]) <= wholeA3) & ~np.isin(np.sign(offsets[0]), list(blocked))
                 near = (inPeak | inBackground) & (np.abs(offsets[1]) <= halfGamma) & (np.abs(offsets[2]) <= halfZ)
                 found['narrowed'] = bool(narrowed)
+                found['centreByHand'] = hand is not None
                 found['a3HalfWidth'] = float(halfA3)
                 # What the number was made from, so that it can be looked at:
                 # the rocking curve of exactly the pixels and steps used, and
@@ -943,7 +960,7 @@ def integrate(ds, ub, hkls, method='intArea', radial=RADIAL, transverse=TRANSVER
         settings = dict(method=method, radial=radial, transverse=transverse, vertical=vertical, shell=shell,
                         background=background, a3Width=a3Width, twoThetaWidth=twoThetaWidth, zWidth=zWidth,
                         centring=centring, ringTolerance=ringTolerance, chi2Limit=chi2Limit, solidAngle=solidAngle,
-                        reference=reference, narrow=narrow, a3Widths=a3Widths)
+                        reference=reference, narrow=narrow, a3Widths=a3Widths, centres=centres)
         results += _stitched(ds, ub, results, settings)
     return results
 
@@ -969,13 +986,19 @@ def parameterOf(df, parameter='temperature'):
 
     Kwargs:
 
-        - parameter (str): 'temperature', 'field', 'electric field' or 'file' (default 'temperature')
+        - parameter (str): 'temperature', 'field', 'electric field', 'file number' or 'file' (default 'temperature')
 
     Returns:
 
-        - the mean of what the file holds (float), or nan. 'file' gives nan:
-          the series then runs along the order of the files.
+        - the mean of what the file holds (float), or nan. 'file number' is
+          the scan number in the file name (dmc2022n012105.hdf: 12105). 'file'
+          gives nan: the series then runs along the order of the files.
     """
+    if parameter == 'file number':
+        try:
+            return float(int(os.path.splitext(os.path.basename(str(df.fileName)))[0].split('n')[-1]))
+        except (AttributeError, ValueError):
+            return float('nan')
     value = getattr(df, PARAMETERS.get(parameter, ''), None)
     try:
         value = np.asarray(value, dtype=float).ravel()
@@ -985,7 +1008,7 @@ def parameterOf(df, parameter='temperature'):
     return float(value.mean()) if value.size else float('nan')
 
 
-def series(ds, ub, hkls, parameter='temperature', method='intArea', reference=None, **settings):
+def series(ds, ub, hkls, parameter='temperature', method='intArea', reference=None, values=None, **settings):
     """Integrate the same reflections in every file of `ds`, each file on its own, and say for every result at which temperature (or field) it was measured.
 
     An order parameter, a rocking curve followed through a transition. Files
@@ -999,8 +1022,9 @@ def series(ds, ub, hkls, parameter='temperature', method='intArea', reference=No
 
     Kwargs:
 
-        - parameter (str): 'temperature', 'field', 'electric field', or 'file'
-          for the order of the files (default 'temperature')
+        - parameter (str): 'temperature', 'field', 'electric field', 'file
+          number', or 'file' for the order of the files; with `values` the
+          name of what they are (default 'temperature')
         - method (str): any method of `integrate` (default 'intArea')
         - reference (str or int): None, 'lowest', 'highest', or the index of a
           file. With a reference the methods that fit ('profile', 'intArea',
@@ -1010,6 +1034,8 @@ def series(ds, ub, hkls, parameter='temperature', method='intArea', reference=No
           reflections. Above a transition this integrates where the peak was.
           'box' and 'ellipsoid' use a fixed region and do not need it.
           (default None)
+        - values (list): one value per file, typed by hand (nan: none), instead
+          of what the files hold (default None)
         - settings: passed on to `integrate` (radial, transverse, ...)
 
     Returns:
@@ -1020,12 +1046,16 @@ def series(ds, ub, hkls, parameter='temperature', method='intArea', reference=No
     """
     settings = dict(settings, method=method, stitch=False)
     files = list(ds)
-    if parameter == 'file':
+    if values is not None:
+        if len(values) != len(files):
+            raise ValueError('%d values typed for %d files' % (len(values), len(files)))
+        values = [float(v) for v in values]
+    elif parameter == 'file':
         values = [float(i) for i in range(len(files))]
-    elif parameter in PARAMETERS:
+    elif parameter in PARAMETERS or parameter == 'file number':
         values = [parameterOf(df, parameter) for df in files]
     else:
-        raise ValueError("a series runs along %s or 'file', not %r" % (', '.join(repr(p) for p in PARAMETERS), parameter))
+        raise ValueError("a series runs along %s, 'file number' or 'file', not %r" % (', '.join(repr(p) for p in PARAMETERS), parameter))
     chosen = None
     if reference is not None and method in ('profile', 'intArea', 'adaptive'):
         finite = [i for i, v in enumerate(values) if np.isfinite(v)]

@@ -1160,3 +1160,36 @@ def test_the_region_of_a_reflection_can_be_looked_at():
     assert np.isnan(views['detector']).sum() == 1
     df.mask = _cache['mask'].copy()
     assert Integration.regionImages(df, {'hkl': [1, 0, 0]}) is None
+
+
+def test_a_centre_set_by_hand_is_where_the_region_goes():
+    """For a reflection the data show elsewhere than predicted. A file whose A3 is shifted by d (twice the
+    half-width of the window), integrated with its A3 centre put d further by hand, gives what the unshifted file
+    gives at the prediction; an angle and a height given by hand are those of the region."""
+    df = scan()
+    if df is None:
+        return skip()
+    q0 = qAt(df, 95.0, 80.0, 0.5)
+    put(df, synthetic(df, [(q0, 0.012, 0.3)], flat=3.0e-5))
+    original = np.array(df.A3, dtype=float)
+    for method in ('box', 'intArea'):
+        plain = Integration.integrate([df], np.eye(3), [q0], method=method)[0]
+        d = 2.0 * plain['a3HalfWidth']
+        try:
+            df.A3 = original + d
+            astray = Integration.integrate([df], np.eye(3), [q0], method=method)[0]
+            hand = Integration.integrate([df], np.eye(3), [q0], method=method,
+                                         centres={tuple(q0): (plain['region']['centre'][0] + d, None, None)})[0]
+        finally:
+            df.A3 = original
+        assert abs(astray['intensity'] / plain['intensity'] - 1.0) > 0.05, method
+        assert np.isclose(hand['intensity'], plain['intensity'], rtol=1e-6), (method, hand['intensity'], plain['intensity'])
+        assert np.isclose(hand['sigma'], plain['sigma'], rtol=1e-6), method
+        assert hand['centreByHand'] and not plain['centreByHand'] and not astray['centreByHand']
+    a0, g0, z0 = plain['region']['centre']
+    given = Integration.integrate([df], np.eye(3), [q0], method='box', centres={tuple(q0): (None, 80.3, z0 + 0.004)})[0]
+    assert np.allclose(given['region']['centre'], (a0, np.deg2rad(80.3), z0 + 0.004), rtol=0, atol=1e-12)
+    # the same centre in every file
+    twice = Integration.integrate([df, df], np.eye(3), [q0], method='box', stitch=False,
+                                  centres={tuple(q0): (None, 80.3, z0 + 0.004)})
+    assert len(twice) == 2 and all(r['region']['centre'] == given['region']['centre'] for r in twice)

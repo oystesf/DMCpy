@@ -36,7 +36,7 @@ def Tester():
         
         ds_sub = DataSet.DataSet(dataFiles_sub)
 
-        # we can choose if we write the subtracted data into the original data file or if we make a new file.
+        # the background is kept in memory, or in new files if saveToFile is True: saveToNewFile names them. The original data files are not written to.
         ds.directSubtractDS(ds_sub,saveToFile=True,saveToNewFile='subtracted_data.hdf')
 
         #saveToFile (bool): If True, save background to data file, else save in RAM (default False)

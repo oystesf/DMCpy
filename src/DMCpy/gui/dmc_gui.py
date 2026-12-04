@@ -87,6 +87,11 @@ APP_NAME = 'DMC browser'
 CONFIG_NAME = 'dmc_gui_config.json'
 CONFIG_VERSION = 1
 
+#: a reflection within this |Q| distance (1/AA) of a powder line is marked as lying on it
+RING_TOLERANCE = 0.05
+#: more HKL than this is not searched: it is a wavelength or a cell that was mistyped
+MAX_INDICES = 1000000
+
 #: The Measurement tab writes instrument scripts from templates that have not
 #: been checked against the instrument control software, and is not ready to
 #: be used. It is built, so that its settings and its tests live on, but not
@@ -143,8 +148,16 @@ FILE_COLUMNS = [('numor', 'numor', '{0:.0f}'),
 #  Small helpers
 # --------------------------------------------------------------------------- #
 
+FONTS = {'window': 0.0, 'figure': 0.0}
+
+
 def applyStyle():
     matplotlib.rcParams.update(STYLE)
+    size = FONTS['figure']
+    if size:
+        matplotlib.rcParams.update({'font.size': size, 'axes.labelsize': size + 1, 'axes.titlesize': size,
+                                    'xtick.labelsize': max(size - 1, 4), 'ytick.labelsize': max(size - 1, 4),
+                                    'legend.fontsize': max(size - 2, 4)})
 
 
 def makeFigure(width, height):
@@ -211,6 +224,124 @@ def pair(text, widget, tip=None):
         lab.setToolTip(tip)
         widget.setToolTip(tip)
     return holder
+
+
+def stepButtons(owner, combo, grid, row):
+    """'◀ Previous' and 'Next ▶' in columns 0 and 1 of a grid row under a list of files: each moves the list by one, so
+    the list's own handler does the rest. Off at the ends of the list. Returns the function that sets them on and off."""
+    owner.previousButton = QtWidgets.QPushButton('◀ Previous')
+    owner.nextButton = QtWidgets.QPushButton('Next ▶')
+    for column, (button, step) in enumerate(((owner.previousButton, -1), (owner.nextButton, 1))):
+        button.setToolTip('Show the %s loaded file.' % ('previous' if step < 0 else 'next'))
+        button.clicked.connect(lambda checked=False, step=step: combo.setCurrentIndex(combo.currentIndex() + step))
+        grid.addWidget(button, row, column)
+
+    def update(*args):
+        index, count = combo.currentIndex(), combo.count()
+        owner.previousButton.setEnabled(index > 0)
+        owner.nextButton.setEnabled(0 <= index < count - 1)
+    combo.currentIndexChanged.connect(update)
+    update()
+    return update
+
+
+def seriesGroups(ds, parameter='temperature', tolerance=0.05, values=None):
+    """The files of a data set as the values of a series: ([(value, [file indices])], [(file index, why left out)]).
+
+    The value of a file is what the Integrate tab's series takes (Integration.parameterOf: the measured temperature or
+    field, not the title, or the scan number of 'file number'), or `values`, one per file typed by hand (nan: none).
+    Sorted along it; a file within `tolerance` (a fraction) of the lowest file of the value before joins that value, as
+    several files loaded at once are put together. The value is the mean of its files. File numbers and typed values
+    take no tolerance: only equal values join.
+    """
+    tolerance = tolerance if values is None and parameter != 'file number' else 0.0
+    why = 'no %s recorded' % parameter if values is None else 'no value typed'
+    values = [Integration.parameterOf(df, parameter) for df in ds] if values is None else [float(v) for v in values]
+    groups, left = [], []
+    for i in sorted(range(len(values)), key=lambda i: values[i] if np.isfinite(values[i]) else np.inf):
+        if not np.isfinite(values[i]):
+            left.append((i, why))
+        elif groups and abs(values[i] - values[groups[-1][0]]) <= tolerance * max(abs(values[groups[-1][0]]), 1e-3):
+            groups[-1].append(i)
+        else:
+            groups.append([i])
+    return [(float(np.mean([values[i] for i in g])), g) for g in groups], left
+
+
+def seriesSets(widget, main):
+    """[(name, value, DataSet of its files)] of the series in use (its differences after "Subtract..."), or None after
+    saying what to do."""
+    if main.series is None:
+        errorBox(widget, APP_NAME, 'Make a series first: Files tab, "Series...".')
+        return None
+    if main.series.get('sets') is not None:
+        return main.series['sets']
+    return [(seriesName(v, main.series['parameter']), v, DataSet.DataSet([main.ds[i] for i in g])) for v, g in main.series['groups']]
+
+
+def commonA3(widget, sets):
+    """The series with every scan cut to the A3 range all its scans share, and that range: ([(name, value, DataSet)],
+    (low, high)); None after naming the scans when they share none. The loaded files are not changed (a3Steps)."""
+    files = [df for _name, _value, sub in sets for df in sub]
+    low, high = max(np.min(df.A3) for df in files), min(np.max(df.A3) for df in files)
+    inside = [np.flatnonzero((np.asarray(df.A3) >= low - 0.01) & (np.asarray(df.A3) <= high + 0.01)) for df in files]
+    if any(steps.size == 0 for steps in inside):
+        errorBox(widget, APP_NAME, 'The scans of the series share no A3 range. Untick "same A3 range for all" to cut each '
+                 'scan whole.\n\n' + '\n'.join('%s: A3 %.2f .. %.2f' % (os.path.basename(df.fileName), np.min(df.A3),
+                                                                      np.max(df.A3)) for df in files))
+        return None
+    cut = iter([df if steps.size == len(df) else a3Steps(df, steps) for df, steps in zip(files, inside)])
+    return [(name, value, DataSet.DataSet([next(cut) for _df in sub])) for name, value, sub in sets], (low, high)
+
+
+def a3Steps(df, steps):
+    """A copy of a scan with only the given steps, as an aborted scan is read: counts, monitor and mask (and the variance
+    of subtracted counts) cut to them, the rotations computed again from their A3. The normalisation is as before."""
+    import copy
+    steps = slice(steps[0], steps[-1] + 1) if steps[-1] - steps[0] + 1 == len(steps) else steps   # a view, not a copy
+    new = copy.copy(df)
+    new.sample = copy.copy(df.sample)               # A3 is kept in the sample
+    new.countShape = (np.arange(len(df))[steps].size,) + tuple(df.countShape[1:])
+    new._counts, new.monitor, new.mask = df.counts[steps], np.asarray(df.monitor)[steps], df.mask[steps]
+    if getattr(df, 'hasBackground', False):
+        new._variance = df.variance[steps]
+    new.A3 = np.asarray(df.A3)[steps]               # the setter computes the rotations of these steps
+    return new
+
+
+def sameA3Box(seriesBox):
+    """The "same A3 range for all" box beside a "whole series" box: ticked, and used only with it."""
+    box = QtWidgets.QCheckBox('same A3 range for all')
+    box.setToolTip('Cut every value of the series from the A3 range that all its scans share, so that every panel is\n'
+                   'the mean over the same part of reciprocal space. Frames a longer scan adds reach a bin away from\n'
+                   'its peak and make the peak look weaker. Unticked, every scan is cut whole.')
+    box.setChecked(True)
+    box.setEnabled(seriesBox.isChecked())
+    seriesBox.toggled.connect(box.setEnabled)
+    return box
+
+
+def seriesPairs(ds, files, reference):
+    """Each of `files` with the file of `reference` that has the same A3 steps: ([(file, reference file)], [(file, why)])."""
+    pairs, left = [], []
+    for i in files:
+        match = [j for j in reference if np.size(ds[j].A3) == np.size(ds[i].A3) and np.allclose(ds[j].A3, ds[i].A3, atol=0.01)]
+        if match:
+            pairs.append((i, match[0]))
+        else:
+            left.append((i, 'no file of the reference with the same A3 steps'))
+    return pairs, left
+
+
+def seriesName(value, parameter='temperature'):
+    """A value of a series as it is written on a panel: 64 mK, 7.64 K, 0.5 T, file number 12105; typed values with the
+    name (unit) they were given: field 0.5 T."""
+    if parameter == 'temperature':
+        return '%.0f mK' % (value * 1e3) if value < 1 else '%.2f K' % value
+    if parameter in ('field', 'file number'):
+        return '%.3g T' % value if parameter == 'field' else 'file number %d' % value
+    name, _, unit = parameter.partition(' (')
+    return ('%s %.4g %s' % (name, value, unit.rstrip(')'))).strip()
 
 
 def monospace(pointSize=8):
@@ -339,10 +470,72 @@ def sameLength(B, length, tolerance=0.02, most=4):
     return [(name, q) for _rank, name, q in sorted(found.values(), key=lambda row: abs(row[2] - length))]
 
 
-def nominalSample(sample, cell, p1, p2):
+def noWheel(widget):
+    """The wheel over this widget scrolls what it sits in instead of changing the widget."""
+    widget.wheelEvent = lambda event: event.ignore()
+    return widget
+
+
+def cellProblem(cell):
+    """None if the six numbers can be a unit cell, else a sentence saying why not."""
+    c = np.asarray(cell, dtype=float)
+    if c.shape != (6,) or not np.all(np.isfinite(c)) or np.any(c[:3] <= 0.0):
+        return 'the cell needs three positive lengths and three angles.'
+    if np.any(c[3:] <= 0.0) or np.any(c[3:] >= 180.0):
+        return 'the cell angles must be between 0 and 180 deg.'
+    cosines = np.cos(np.radians(c[3:]))
+    if 1.0 - np.sum(cosines ** 2) + 2.0 * np.prod(cosines) <= 1e-9:
+        return 'these three angles cannot belong to a cell.'
+    return None
+
+
+def projectionProblem(cell, p1, p2):
+    """None if p1 and p2 are two non-parallel vectors in this cell, else a sentence saying why not."""
+    problem = cellProblem(cell)
+    if problem:
+        return problem
+    p1, p2 = np.asarray(p1, dtype=float), np.asarray(p2, dtype=float)
+    if p1.shape != (3,) or p2.shape != (3,) or not (np.all(np.isfinite(p1)) and np.all(np.isfinite(p2))):
+        return 'a projection vector is three numbers.'
+    if not np.any(p1) or not np.any(p2):
+        return 'a projection vector cannot be zero.'
+    with np.errstate(all='ignore'):
+        B = UB.bMatrix(cell)
+        a, b = B @ p1, B @ p2
+        cross = np.cross(a, b)
+        scale = np.linalg.norm(a) * np.linalg.norm(b)
+    if not (np.all(np.isfinite(cross)) and np.isfinite(scale)):
+        return 'the vectors are too large.'
+    if np.linalg.norm(cross) <= 1e-9 * scale:
+        return 'p1 and p2 are parallel: they give no plane.'
+    return None
+
+
+def detectorText(twoTheta, radius, ofFile):
+    """What the report says about the detector range and radius a plan used."""
+    t = np.abs(np.asarray(twoTheta, dtype=float))
+    t = t[np.isfinite(t)]
+    return ('of the file (|2theta| %g to %g deg, radius %g m)' if ofFile else
+            'assumed (position 0, |2theta| %g to %g deg, radius %g m)') % (t.min(), t.max(), radius)
+
+
+def projectionTriple(cell, p1, p2):
+    """(p1, p2, p3, angle between p1 and p2 in degrees) as Sample.setProjectionVectors makes them: p3
+    perpendicular to p1 and p2 in Q. The angle is in the cell."""
+    from DMCpy import _tools
+    B = UB.bMatrix(cell)
+    p1, p2 = np.asarray(p1, dtype=float), np.asarray(p2, dtype=float)
+    a, b = B @ p1, B @ p2
+    p3 = _tools.LengthOrder(np.linalg.inv(B) @ np.cross(a, b))
+    angle = float(np.degrees(np.arccos(np.clip(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)), -1.0, 1.0))))
+    return p1, p2, np.asarray(p3, dtype=float), angle
+
+
+def nominalSample(sample, cell, p1, p2, a3Shift=0.0):
     """A copy of a sample with the cell given and the plane of p1 and p2
     horizontal, p1 along x: what can be said about an experiment before any
-    reflection has been found. The rotation about the vertical is arbitrary."""
+    reflection has been found. The rotation about the vertical is arbitrary,
+    unless a3Shift (degrees) is given: every A3 is then that much larger."""
     import copy
     from DMCpy import _tools
     B = UB.bMatrix(cell)
@@ -353,6 +546,10 @@ def nominalSample(sample, cell, p1, p2):
     x = a / np.linalg.norm(a)
     z = z / np.linalg.norm(z)
     ub = np.array([x, np.cross(z, x), z]) @ B
+    if a3Shift:
+        # A3(q, phi) = A3(q, 0) - phi: turning the crystal by -shift about z adds the shift to every A3
+        c, s = np.cos(np.radians(-a3Shift)), np.sin(np.radians(-a3Shift))
+        ub = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]) @ ub
     nominal = copy.deepcopy(sample)
     with warnings.catch_warnings():
         warnings.filterwarnings('ignore', message='Updating UB matrix with B', category=UserWarning)
@@ -365,12 +562,33 @@ def nominalSample(sample, cell, p1, p2):
     return nominal
 
 
+def cellFromUB(ub):
+    """[a, b, c, alpha, beta, gamma] (AA, degrees) of a UB with 2 pi inside (Q = UB hkl): the metric of the cell is
+    4 pi^2 (UB^T UB)^-1."""
+    g = 4.0 * np.pi ** 2 * np.linalg.inv(np.asarray(ub, dtype=float).T @ np.asarray(ub, dtype=float))
+    length = np.sqrt(np.diag(g))
+    return [float(v) for v in length] + [float(np.degrees(np.arccos(g[j, k] / (length[j] * length[k]))))
+                                         for j, k in ((1, 2), (0, 2), (0, 1))]
+
+
 def confirmBox(parent, title, text):
     """Factored out so the headless test can answer it."""
     reply = QtWidgets.QMessageBox.question(
         parent, title, text,
         QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No)
     return reply == QtWidgets.QMessageBox.Yes
+
+
+def choiceBox(parent, title, text, yes, no):
+    """Two named buttons; True for the first.  Factored out so the headless test can answer it."""
+    box = QtWidgets.QMessageBox(parent)
+    box.setWindowTitle(title)
+    box.setFont(monospace())
+    box.setText(text)
+    use = box.addButton(yes, QtWidgets.QMessageBox.AcceptRole)
+    box.addButton(no, QtWidgets.QMessageBox.RejectRole)
+    box.exec_()
+    return box.clickedButton() is use
 
 
 def reportException(parent, what):
@@ -665,6 +883,16 @@ class FilesTab(QtWidgets.QWidget):
         row.addWidget(label('selection'))
         row.addWidget(self.numorLabel, 1)
         row.addWidget(self.loadButton)
+        self.seriesButton = QtWidgets.QPushButton('Series...')
+        self.seriesButton.setToolTip('The loaded files as a temperature or field series: files within the tolerance count as\n'
+                                     'one value.  The 1D and 2D cut tabs then cut every value with "whole series".')
+        self.seriesButton.clicked.connect(self.seriesDialog)
+        row.addWidget(self.seriesButton)
+        self.subtractButton = QtWidgets.QPushButton('Subtract...')
+        self.subtractButton.setToolTip('One value of the series minus another, or the series minus a reference, file by file\n'
+                                       'with scale 1.0 on the monitor.  The loaded files keep their counts.')
+        self.subtractButton.clicked.connect(self.subtractDialog)
+        row.addWidget(self.subtractButton)
         outer.addLayout(row)
 
     # -- scanning ----------------------------------------------------------- #
@@ -868,6 +1096,164 @@ class FilesTab(QtWidgets.QWidget):
         self.progress.setVisible(False)
         self.loadButton.setEnabled(True)
 
+    def seriesDialog(self):
+        """The loaded files grouped into the values of a series; "Use this series" hands it to the cut tabs."""
+        ds = self.main.ds
+        if ds is None:
+            errorBox(self, APP_NAME, 'Load some files first.')
+            return None
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle('Series of the loaded files')
+        box = QtWidgets.QVBoxLayout(dialog)
+        row = QtWidgets.QHBoxLayout()
+        dialog.alongT = QtWidgets.QRadioButton('temperature')
+        dialog.alongT.setChecked(True)
+        dialog.alongB = QtWidgets.QRadioButton('field')
+        dialog.alongN = QtWidgets.QRadioButton('file number')
+        dialog.alongN.setToolTip('The scan number in the file name (dmc2022n012105: 12105); every file is its own value.')
+        dialog.alongX = QtWidgets.QRadioButton('typed')
+        dialog.alongX.setToolTip('A value typed for each file in the value column, e.g. the field set by hand.\n'
+                                 'Files left empty are left out; files with the same value are joined.')
+        dialog.labelEdit = QtWidgets.QLineEdit('field (T)')
+        dialog.labelEdit.setToolTip('What the typed values are, as name (unit): on the panels and in the export.')
+        dialog.typed = [float('nan')] * len(ds)
+        dialog.tolerance = spin(5.0, 0.0, 100.0, 1.0, 2, 80)
+        dialog.tolerance.setToolTip('A file within this many per cent of the lowest file of a value joins that value.')
+        for w in (label('along'), dialog.alongT, dialog.alongB, dialog.alongN, dialog.alongX, dialog.labelEdit):
+            row.addWidget(w)
+        row.addWidget(pair('tolerance (%)', dialog.tolerance))
+        row.addStretch(1)
+        box.addLayout(row)
+        dialog.table = QtWidgets.QTableWidget(0, 6)
+        dialog.table.setHorizontalHeaderLabels(['value', 'files', 'of each file', 'spread', 'A3 (deg)', 'title'])
+        box.addWidget(dialog.table, 1)
+
+        def fill(*args):
+            typed = dialog.alongX.isChecked()
+            parameter = ('temperature' if dialog.alongT.isChecked() else 'field' if dialog.alongB.isChecked()
+                         else 'file number' if dialog.alongN.isChecked() else dialog.labelEdit.text().strip() or 'typed')
+            unit = {'temperature': 'K', 'field': 'T'}.get(parameter, '')
+            groups, left = seriesGroups(ds, parameter, dialog.tolerance.value() / 100.0, dialog.typed if typed else None)
+            # typed: a row per file, the value column to type in; else a row per value
+            entries = [('%.6g' % v if np.isfinite(v) else '', [i]) for i, v in enumerate(dialog.typed)] if typed else \
+                [(seriesName(v, parameter), g) for v, g in groups] + [('left out', [i]) for i, _ in left]
+            rows = []
+            for value, files in entries:
+                each = [dialog.typed[i] if typed else Integration.parameterOf(ds[i], parameter) for i in files]
+                spread = ('%.3g %s' % (max(each) - min(each), unit)).strip() if len(files) > 1 else ''
+                a3 = '%.1f to %.1f' % (min(float(np.min(ds[i].A3)) for i in files), max(float(np.max(ds[i].A3)) for i in files))
+                title = ', '.join(sorted(set(str(np.ravel(getattr(ds[i], 'title', ''))[0]) for i in files)))
+                why = dict(left).get(files[0], '')
+                rows.append([value, ', '.join(os.path.basename(ds[i].fileName) for i in files),
+                             ', '.join('%.4g' % v for v in each if np.isfinite(v)), spread, a3, (title + '  ' + why).strip()])
+            dialog.table.blockSignals(True)
+            dialog.table.setRowCount(len(rows))
+            for r, cells in enumerate(rows):
+                for c, text in enumerate(cells):
+                    # the cell being typed in is changed, not replaced
+                    item = dialog.table.item(r, c)
+                    item.setText(text) if item is not None else dialog.table.setItem(r, c, QtWidgets.QTableWidgetItem(text))
+            dialog.table.blockSignals(False)
+            dialog.table.resizeColumnsToContents()
+            dialog.tolerance.setEnabled(parameter in ('temperature', 'field'))
+            dialog.labelEdit.setEnabled(typed)
+            dialog.series = {'parameter': parameter, 'tolerance': dialog.tolerance.value() / 100.0, 'groups': groups,
+                             'left': left, 'values': list(dialog.typed) if typed else None}
+
+        def edited(item):
+            if dialog.alongX.isChecked() and item.column() == 0:
+                try:
+                    dialog.typed[item.row()] = float(item.text())
+                except ValueError:
+                    dialog.typed[item.row()] = float('nan')
+                fill()
+        dialog.table.itemChanged.connect(edited)
+        for w in (dialog.alongT, dialog.alongB, dialog.alongN, dialog.alongX):
+            w.toggled.connect(lambda on: on and fill())
+        dialog.labelEdit.textChanged.connect(fill)
+        dialog.tolerance.valueChanged.connect(fill)
+        fill()
+        buttons = QtWidgets.QDialogButtonBox()
+        dialog.useButton = buttons.addButton('Use this series', QtWidgets.QDialogButtonBox.AcceptRole)
+        buttons.addButton(QtWidgets.QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        box.addWidget(buttons)
+
+        def use():
+            self.main.series = dialog.series
+            # the viewer steps through the files along the series, each with its value
+            order = [(i, seriesName(v, dialog.series['parameter'])) for v, g in dialog.series['groups'] for i in g]
+            self.main.interactiveTab.setDataSet(ds, [i for i, _n in order], ['%s   %s' % (n, os.path.basename(ds[i].fileName)) for i, n in order])
+            self.statusMessage.emit('series of %d values along %s' % (len(dialog.series['groups']), dialog.series['parameter']))
+        dialog.accepted.connect(use)
+        dialog.resize(860, 420)
+        dialog.show()
+        self._seriesDialog = dialog
+        return dialog
+
+    def subtractDialog(self):
+        """One value of the series minus another, or every value minus a reference: file by file with the file of the same
+        A3 steps, scaled to the monitor of every step (DataSet.directSubtractDS, on copies: the loaded files keep their
+        counts). The cut tabs' "whole series" then cuts the differences."""
+        import copy
+        series = self.main.series
+        if series is None:
+            errorBox(self, APP_NAME, 'Make a series first: "Series...".')
+            return None
+        p = series['parameter']
+        names = [seriesName(v, p) for v, _g in series['groups']]
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle('Subtract')
+        box = QtWidgets.QVBoxLayout(dialog)
+        dialog.seriesMinus = QtWidgets.QRadioButton('the series minus the reference')
+        dialog.seriesMinus.setChecked(True)
+        dialog.oneMinus = QtWidgets.QRadioButton('one value minus another')
+        box.addWidget(dialog.seriesMinus)
+        box.addWidget(dialog.oneMinus)
+        lists = QtWidgets.QHBoxLayout()
+        dialog.first, dialog.second = QtWidgets.QListWidget(), QtWidgets.QListWidget()
+        for w, title, row in ((dialog.first, 'value', 0), (dialog.second, 'minus (the reference)', len(names) - 1)):
+            w.addItems(names)
+            w.setCurrentRow(row)
+            column = QtWidgets.QVBoxLayout()
+            column.addWidget(label(title))
+            column.addWidget(w)
+            lists.addLayout(column)
+        dialog.first.setEnabled(False)
+        dialog.oneMinus.toggled.connect(dialog.first.setEnabled)
+        box.addLayout(lists)
+        buttons = QtWidgets.QDialogButtonBox()
+        dialog.subtractButton = buttons.addButton('Subtract', QtWidgets.QDialogButtonBox.AcceptRole)
+        buttons.addButton(QtWidgets.QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        box.addWidget(buttons)
+
+        def subtract():
+            ds, reference = self.main.ds, series['groups'][dialog.second.currentRow()]
+            values = [series['groups'][dialog.first.currentRow()]] if dialog.oneMinus.isChecked() else [g for g in series['groups'] if g is not reference]
+            sets, left = [], []
+            with Busy(self.main, 'subtracting'):
+                for value, files in values:
+                    pairs, out = seriesPairs(ds, files, reference[1])
+                    left += out
+                    if pairs:
+                        fg = DataSet.DataSet([copy.copy(ds[i]) for i, _j in pairs])
+                        fg.directSubtractDS(DataSet.DataSet([ds[j] for _i, j in pairs]))
+                        sets.append(('%s - %s' % (seriesName(value, p), seriesName(reference[0], p)), value, fg))
+            self.main.series = dict(series, sets=sets)
+            if left:
+                errorBox(self, APP_NAME, 'Left out, without a file of the reference with the same A3 steps:\n'
+                         + '\n'.join(os.path.basename(ds[i].fileName) for i, _why in left))
+            self.statusMessage.emit('%d differences; "whole series" in the cut tabs cuts them' % len(sets))
+        dialog.accepted.connect(subtract)
+        dialog.show()
+        for w in (dialog.first, dialog.second):     # once shown: the reference, at the end, in view
+            w.scrollToItem(w.currentItem())
+        self._subtractDialog = dialog
+        return dialog
+
 
 # --------------------------------------------------------------------------- #
 #  Sample and UB
@@ -983,33 +1369,49 @@ class SampleTab(QtWidgets.QWidget):
         grid.addWidget(pair('HKL1', self.hkl1Edit, hTip), 0, 1)
         grid.addWidget(pair('Q2 (1/AA)', self.q2Edit, qTip), 1, 0)
         grid.addWidget(pair('HKL2', self.hkl2Edit, hTip), 1, 1)
-        self.p1Edit = QtWidgets.QLineEdit('')
-        self.p2Edit = QtWidgets.QLineEdit('')
-        projTip = ('The two HKL directions the 3D viewer plots along.\n\n'
-                   'Leave empty to use the two reflections above, which is\n'
-                   'what you normally want: the plane you aligned to is the\n'
-                   'plane you want to look at.  The third axis is taken\n'
-                   'orthogonal to these two.')
-        # These two are only the directions the plots run along. They were
-        # labelled 'view along' and 'and', and were taken for the place of the
-        # propagation vector, which belongs on the UB tab.
-        for edit, example in ((self.p1Edit, '1 1 0'), (self.p2Edit, '0 0 1')):
-            edit.setPlaceholderText('empty: along the reflection above; or e.g. %s' % example)
-        grid.addWidget(pair('plot axis 1 (HKL)', self.p1Edit, projTip), 2, 0)
-        grid.addWidget(pair('plot axis 2 (HKL)', self.p2Edit, projTip), 2, 1)
-
         self.alignButton = QtWidgets.QPushButton('Apply UB')
         self.alignButton.setToolTip(
             'Run DataSet.alignToRefs with these two reflections.\n'
-            'Needs data to be loaded first.')
+            'Needs data to be loaded first.\n\n'
+            'The projection vectors below stay as they are; when both are\n'
+            'empty they become the two reflections.')
         self.alignButton.clicked.connect(self.applyUB)
-        grid.addWidget(self.alignButton, 3, 0)
-        self.viewButton = QtWidgets.QPushButton('Set view only')
-        self.viewButton.setToolTip('Change the two directions the plots run along and leave the UB\n'
-                                   'as it is.  Apply UB would replace a refined UB by the one through\n'
-                                   'the two reflections.')
-        self.viewButton.clicked.connect(self.applyView)
-        grid.addWidget(self.viewButton, 3, 1)
+        grid.addWidget(self.alignButton, 2, 0)
+        self.ubHandButton = QtWidgets.QPushButton('UB by hand...')
+        self.ubHandButton.setToolTip('Type or paste a UB (Q = UB hkl in 1/AA, as the report below prints it) and apply it;\n'
+                                     'the cell follows from it.')
+        self.ubHandButton.clicked.connect(lambda *_args: self.ubByHand())
+        grid.addWidget(self.ubHandButton, 2, 1)
+        outer.addWidget(box)
+
+        box = QtWidgets.QGroupBox('projection vectors')
+        grid = QtWidgets.QGridLayout(box)
+        #: (p1, p2) as set with the button or by Apply UB; None before
+        self.projection = None
+        #: said in the label when the vectors could not be put on new files
+        self.projectionNote = ''
+        self.p1Edit = QtWidgets.QLineEdit('')
+        self.p2Edit = QtWidgets.QLineEdit('')
+        projTip = ('The two HKL directions the 3D viewer plots along.\n\n'
+                   'They need no UB: they are kept and used as soon as there is one.\n'
+                   'Apply UB leaves them as they are; if both are empty there, they\n'
+                   'become the two reflections of the box above.  The third axis is\n'
+                   'taken orthogonal to these two.')
+        for edit, example in ((self.p1Edit, '1 1 0'), (self.p2Edit, '0 0 1')):
+            edit.setPlaceholderText('e.g. %s' % example)
+        grid.addWidget(pair('p1 (HKL)', self.p1Edit, projTip), 0, 0)
+        grid.addWidget(pair('p2 (HKL)', self.p2Edit, projTip), 0, 1)
+        self.setProjectionButton = QtWidgets.QPushButton('Set projection vectors')
+        self.setProjectionButton.setToolTip(
+            'Set the two directions the plots run along, with or without a UB.\n'
+            'Without one they are kept and applied when a UB is; the viewer and the\n'
+            'plots show r.l.u. only once there is a UB, and are in Q (1/AA) until then.')
+        self.setProjectionButton.clicked.connect(lambda *_args: self.setProjection())
+        grid.addWidget(self.setProjectionButton, 1, 0)
+        self.projectionLabel = QtWidgets.QLabel('')
+        self.projectionLabel.setWordWrap(True)
+        self.projectionLabel.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        grid.addWidget(self.projectionLabel, 2, 0, 1, 2)
         outer.addWidget(box)
 
         self.ubApplied = False
@@ -1020,9 +1422,23 @@ class SampleTab(QtWidgets.QWidget):
         self.report.setFont(monospace())
         self.report.setLineWrapMode(QtWidgets.QPlainTextEdit.NoWrap)
         outer.addWidget(self.report, 1)
+        self.ubChanged.connect(self.updateProjectionLabel)
+        for w in self.cellEdits:
+            w.valueChanged.connect(self._cellChanged)
+        self.updateProjectionLabel()
 
     def unitCell(self):
         return [w.value() for w in self.cellEdits]
+
+    def _cellChanged(self, *_args):
+        """Without a UB the vectors on the files follow the cell typed here; the label always does."""
+        ds = getattr(self.main, 'ds', None)
+        if ds is not None and self.projection is not None and not self.ubApplied:
+            try:
+                self.putProjection(ds, *self.projection)
+            except Exception:
+                pass
+        self.updateProjectionLabel()
 
     def setUnitCell(self, cell):
         for w, v in zip(self.cellEdits, cell):
@@ -1044,6 +1460,11 @@ class SampleTab(QtWidgets.QWidget):
         if np.allclose(q1, 0) or np.allclose(q2, 0):
             errorBox(self, APP_NAME, 'Q1 and Q2 must be non-zero.')
             return
+        if np.linalg.norm(np.cross(h1, h2)) < 1e-6 * np.linalg.norm(h1) * np.linalg.norm(h2):
+            errorBox(self, APP_NAME, 'HKL1 (%g %g %g) and HKL2 (%g %g %g) are %s: two reflections on one line through the '
+                     'origin do not fix the orientation.\n\nIndex the second reflection with indices that are not a '
+                     'multiple of the first.' % (tuple(h1) + tuple(h2) + ('opposite' if np.dot(h1, h2) < 0 else 'parallel',)))
+            return
         # Do the two reflections fit the cell? A UB goes through any two
         # reflections, so a wrong index or a wrong cell gives no error, only
         # an orientation in which nothing else is where it should be.
@@ -1057,16 +1478,22 @@ class SampleTab(QtWidgets.QWidget):
         if self.ubApplied and not self.ubSource.startswith('two reflections') and not confirmBox(
                 self, APP_NAME, 'The UB in use is ' + self.ubSource + '.\n\nApply UB replaces it by the UB '
                 'through the two reflections of this tab, and the refinement is lost.\n'
-                'To change only the directions of the plots, use "Set view only".\n\nReplace it?'):
+                'To change only the projection vectors, use "Set projection vectors".\n\nReplace it?'):
             return
-        # Projection defaults to the aligned plane, as the shortest indices
+        # The projection vectors stay as they are. An empty field defaults to
+        # the aligned plane, as the shortest indices
         # along the two reflections: (3 3 0) and (0 0 6) are plotted along
         # (1 1 0) and (0 0 1).
+        typed1, typed2 = self.p1Edit.text().strip(), self.p2Edit.text().strip()
         try:
-            p1 = parseVector(self.p1Edit.text()) if self.p1Edit.text().strip() else shortest(h1)
-            p2 = parseVector(self.p2Edit.text()) if self.p2Edit.text().strip() else shortest(h2)
+            p1 = parseVector(typed1) if typed1 else shortest(h1)
+            p2 = parseVector(typed2) if typed2 else shortest(h2)
         except ValueError as exc:
             errorBox(self, APP_NAME, str(exc))
+            return
+        problem = projectionProblem(cell, p1, p2)
+        if problem:
+            errorBox(self, APP_NAME, 'Projection vectors: ' + problem)
             return
         try:
             with Busy(self.main, 'aligning'):
@@ -1083,32 +1510,149 @@ class SampleTab(QtWidgets.QWidget):
             reportException(self, 'Alignment')
             return
         self.ubApplied = True
+        self.projection = (list(p1), list(p2))
+        self.projectionNote = ''
         self.ubSource = 'two reflections, (%g %g %g) and (%g %g %g)' % (tuple(h1) + tuple(h2))
         self.describe()
         self.statusMessage.emit('UB applied')
         self.ubChanged.emit()
 
-    def applyView(self):
-        """The projection vectors alone: the UB stays."""
-        ds = self.main.ds
-        if ds is None or not self.ubApplied:
-            errorBox(self, APP_NAME, 'The view is set on a UB, and none has been applied yet.')
-            return
+    def ubByHand(self):
+        """A pop-up with the UB as nine boxes, filled with the UB in use; "Apply this UB" applies what is typed."""
+        if self.main.ds is None:
+            errorBox(self, APP_NAME, 'Load some files first.')
+            return None
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle('UB by hand')
+        box = QtWidgets.QVBoxLayout(dialog)
+        box.addWidget(label('Q = UB hkl in 1/AA, as the report prints it.  Nine numbers pasted into a box fill all nine.'))
+        grid = QtWidgets.QGridLayout()
+        dialog.cells = [QtWidgets.QLineEdit() for _ in range(9)]
+
+        def spread(text):
+            numbers = text.replace(',', ' ').split()
+            for edit, number in zip(dialog.cells, numbers if len(numbers) == 9 else []):
+                edit.blockSignals(True)
+                edit.setText(number)
+                edit.blockSignals(False)
+        for k, edit in enumerate(dialog.cells):
+            edit.setText('%+.6f' % np.ravel(self.main.ds[0].sample.UB)[k] if self.ubApplied else '')
+            edit.textChanged.connect(spread)
+            grid.addWidget(edit, k // 3, k % 3)
+        box.addLayout(grid)
+        buttons = QtWidgets.QDialogButtonBox()
+        dialog.applyButton = buttons.addButton('Apply this UB', QtWidgets.QDialogButtonBox.ApplyRole)
+        buttons.addButton(QtWidgets.QDialogButtonBox.Cancel)
+        buttons.rejected.connect(dialog.reject)
+        dialog.applyButton.clicked.connect(lambda *_args: self.applyTypedUB([e.text() for e in dialog.cells]) and dialog.accept())
+        box.addWidget(buttons)
+        dialog.show()
+        self._ubDialog = dialog
+        return dialog
+
+    def applyTypedUB(self, texts):
+        """The UB of nine numbers, row by row, on every file, with the cell that follows from it; True when applied."""
         try:
-            p1 = parseVector(self.p1Edit.text()) if self.p1Edit.text().strip() \
-                else shortest(parseVector(self.hkl1Edit.text()))
-            p2 = parseVector(self.p2Edit.text()) if self.p2Edit.text().strip() \
-                else shortest(parseVector(self.hkl2Edit.text()))
-            ds.setProjectionVectors(p1, p2, p3=None)
-        except Exception as exc:
-            errorBox(self, APP_NAME, 'Could not set the view:\n%s' % exc)
-            return
-        viewer = self.main.viewerTab
-        if viewer.viewer is not None and getattr(viewer, 'builtRlu', True):
-            viewer.discard()
-            viewer.placeholder.setVisible(True)
+            ub = np.array([float(t) for t in texts], dtype=float).reshape(3, 3)
+        except ValueError:
+            errorBox(self, APP_NAME, 'A UB is nine numbers, row by row.')
+            return False
+        if not np.linalg.det(ub) > 1e-12 * np.abs(ub).max() ** 3:
+            errorBox(self, APP_NAME, 'This UB has the determinant %.3g.  It must be positive: a singular matrix has no cell,\n'
+                     'and a negative one is a mirror image.' % np.linalg.det(ub))
+            return False
+        if self.ubApplied and not confirmBox(self, APP_NAME, 'The UB in use is ' + self.ubSource + '.\n\nReplace it by the UB typed by hand?'):
+            return False
+        cell, use = cellFromUB(ub), self.projectionInUse()
+        try:     # the projection vectors as the UB tab's Apply does
+            p1 = parseVector(self.p1Edit.text()) if self.p1Edit.text().strip() else (list(use[0]) if use else parseVector(self.hkl1Edit.text()))
+            p2 = parseVector(self.p2Edit.text()) if self.p2Edit.text().strip() else (list(use[1]) if use else parseVector(self.hkl2Edit.text()))
+        except ValueError as exc:
+            errorBox(self, APP_NAME, str(exc))
+            return False
+        try:
+            with Busy(self.main, 'applying the UB'):
+                UB.applyToDataSet(self.main.ds, {'ub': ub, 'cell': cell}, p1, p2)
+        except Exception:
+            reportException(self, 'Applying the UB')
+            return False
+        # before the cell is set: its signal refreshes the label and rewrites vectors when there is no UB
+        self.projection, self.ubApplied, self.ubSource, self.checkLines = ([float(v) for v in p1], [float(v) for v in p2]), True, 'typed by hand', []
+        self.setUnitCell(cell)
         self.describe()
-        self.statusMessage.emit('view along (%g %g %g) and (%g %g %g); the UB is unchanged' % (tuple(p1) + tuple(p2)))
+        self.statusMessage.emit('UB applied')
+        self.ubChanged.emit()
+        return True
+
+    def setProjection(self):
+        """The projection vectors alone, with or without a UB; the UB stays.
+
+        Without a UB DMCpy's Sample.setProjectionVectors is not called (it would build the rotation
+        from the B matrix alone): the vectors are kept here and written on the samples as P1, P2, P3
+        and projectionVectors, and ds.setProjectionVectors puts them on when a UB is applied."""
+        try:
+            p1 = parseVector(self.p1Edit.text())
+            p2 = parseVector(self.p2Edit.text())
+            problem = projectionProblem(self.unitCell(), p1, p2)
+            if problem:
+                raise ValueError(problem)
+        except ValueError as exc:
+            errorBox(self, APP_NAME, 'Could not set the projection vectors:\n%s' % exc)
+            return
+        ds = self.main.ds
+        if ds is not None:
+            try:
+                self.putProjection(ds, p1, p2)
+            except Exception as exc:
+                errorBox(self, APP_NAME, 'Could not set the projection vectors:\n%s' % exc)
+                return
+        self.projection = (list(p1), list(p2))
+        self.projectionNote = ''
+        self.describe()
+        if ds is not None and self.ubApplied:
+            viewer = self.main.viewerTab
+            if viewer.viewer is not None and getattr(viewer, 'builtRlu', True):
+                viewer.discard()
+                viewer.placeholder.setVisible(True)
+        self.statusMessage.emit('projection vectors (%g %g %g) and (%g %g %g)%s'
+                                % (tuple(p1) + tuple(p2) + ('' if self.ubApplied else '; no UB yet, they wait for one',)))
+
+    def putProjection(self, ds, p1, p2):
+        """On the files: with a UB through DataSet.setProjectionVectors, without one only the vectors."""
+        if self.ubApplied:
+            ds.setProjectionVectors(p1, p2, p3=None)
+            return
+        p1, p2, p3, _angle = projectionTriple(self.unitCell(), p1, p2)
+        for sample in ds.sample:
+            sample.P1, sample.P2, sample.P3 = p1.copy(), p2.copy(), p3.copy()
+            sample.projectionVectors = np.array([p1, p2, p3]).T
+
+    def projectionInUse(self):
+        """(p1, p2) now on the first file, else the ones kept here, else None."""
+        ds = self.main.ds
+        if ds is not None:
+            proj = getattr(ds[0].sample, 'projectionVectors', None)
+            if proj is not None and np.shape(proj) == (3, 3):
+                proj = np.asarray(proj, dtype=float)
+                return list(proj[:, 0]), list(proj[:, 1])
+        return self.projection
+
+    def updateProjectionLabel(self, *_args):
+        vectors = self.projectionInUse()
+        ds = self.main.ds
+        ub = 'UB applied: ' + (self.ubSource or 'applied') if self.ubApplied else 'no UB applied'
+        if vectors is None:
+            self.projectionLabel.setText('No projection vectors set%s; %s' % (self.projectionNote, ub))
+            return
+        # with a UB the cell that counts is the one on the data, otherwise the one typed here
+        cell = np.ravel(ds[0].sample.unitCell) if (self.ubApplied and ds is not None) else self.unitCell()
+        text = lambda v: '(' + ' '.join('%g' % round(float(x), 4) for x in v) + ')'
+        try:
+            p1, p2, p3, angle = projectionTriple(cell, *vectors)
+            self.projectionLabel.setText('p1 = %s, p2 = %s, p3 = %s; angle between p1 and p2 = %.2f deg; %s'
+                                         % (text(p1), text(p2), text(p3), angle, ub))
+        except Exception:
+            self.projectionLabel.setText('p1 = %s, p2 = %s; %s' % (text(vectors[0]), text(vectors[1]), ub))
 
     def typedVectors(self, quiet=False):
         """The propagation vectors as typed: a list of vectors, [] for none, or
@@ -1202,6 +1746,15 @@ class SampleTab(QtWidgets.QWidget):
         self.ubSource = ''
         if self.height.value() != 0.0:
             self.applyHeight(quiet=True)
+        # the projection vectors set before belong to the sample, not to the files: put them on these
+        if self.projection is not None and self.main.ds is not None:
+            try:
+                self.putProjection(self.main.ds, *self.projection)
+            except Exception as exc:
+                self.projection = None
+                self.projectionNote = ' (the earlier ones could not be put on the new files: %s)' % exc
+                self.statusMessage.emit('Projection vectors not kept for the new files (%s): set them again.' % exc)
+        self.updateProjectionLabel()
 
     def applyHeight(self, *_args, quiet=False):
         ds = self.main.ds
@@ -1226,6 +1779,7 @@ class SampleTab(QtWidgets.QWidget):
 
     def describe(self):
         ds = self.main.ds
+        self.updateProjectionLabel()
         if ds is None:
             self.report.setPlainText('No data loaded.')
             return
@@ -1289,15 +1843,21 @@ class UBTab(QtWidgets.QWidget):
     statusMessage = Signal(str)
 
     PEAK_COLUMNS = ['use', 'H', 'K', 'L', 'Qx', 'Qy', 'Qz', '|Q|', 'I', 'voxels',
-                    'A3', 'residual', 'ring']
+                    'A3', 'residual', 'ring', 'status', 'kind', 'S/N', 'distance']
 
     def __init__(self, main):
         super(UBTab, self).__init__()
         self.main = main
+        self._volume = None
+        self._ticks = {}
+        self._ticksSig = self._rowsSig = None
+        self._filling = False
+        self._undo = []
         self._build()
 
     def _build(self):
         outer = QtWidgets.QVBoxLayout(self)
+        outer.addWidget(self._buildPredict())
 
         box = QtWidgets.QGroupBox('UB from many reflections')
         grid = QtWidgets.QGridLayout(box)
@@ -1336,18 +1896,14 @@ class UBTab(QtWidgets.QWidget):
                                     'aimed at the centre of the goniometer and a displaced sample\n'
                                     'is simply off centre.  Tick it for a flat monochromator.')
         self.findButton = QtWidgets.QPushButton('Find peaks')
-        self.indexButton = QtWidgets.QPushButton('Index')
         self.refineButton = QtWidgets.QPushButton('Refine UB')
         self.applyRefinedButton = QtWidgets.QPushButton('Apply refined UB')
         self.applyRefinedButton.setEnabled(False)
         self.findButton.clicked.connect(self.findPeaks)
-        self.indexButton.clicked.connect(self.indexPeaks)
         self.refineButton.clicked.connect(self.refineUB)
         self.applyRefinedButton.clicked.connect(self.applyRefined)
         grid.addWidget(self.maskAl, 0, 0)
         grid.addWidget(self.maskCu, 0, 1)
-        grid.addWidget(pair('threshold (sigma)', self.searchSigmas), 0, 2)
-        grid.addWidget(self.findButton, 0, 3)
         grid.addWidget(pair('index within (1/AA)', self.indexTolerance), 1, 0)
         grid.addWidget(pair('centring', self.centring), 1, 1)
         # the propagation vector is the sample's: the field is on the Sample
@@ -1366,7 +1922,6 @@ class UBTab(QtWidgets.QWidget):
         self.main.sampleTab.splitBox.toggled.connect(showVector)
         showVector()
         grid.addWidget(self.kLabel, 1, 2)
-        grid.addWidget(self.indexButton, 1, 3)
         row = QtWidgets.QHBoxLayout()
         self.useSatellites = QtWidgets.QCheckBox('use satellites')
         self.useSatellites.setToolTip('Refine from the satellites G + k and G - k as well as from the\n'
@@ -1396,7 +1951,6 @@ class UBTab(QtWidgets.QWidget):
             'strong peaks are satellites) and is refused when it explains too little.\n'
             'Which of the equivalent settings of the lattice comes out is arbitrary.')
         self.autoIndexButton.clicked.connect(self.autoIndex)
-        grid.addWidget(self.autoIndexButton, 3, 2)
         self.friedelButton = QtWidgets.QPushButton('Check Friedel pairs')
         self.friedelButton.setToolTip(
             'The sample height from the reflections measured at both h and -h, with no\n'
@@ -1406,6 +1960,13 @@ class UBTab(QtWidgets.QWidget):
         self.friedelButton.clicked.connect(self.checkFriedel)
         grid.addWidget(self.friedelButton, 3, 1)
         outer.addWidget(box)
+        unknown = QtWidgets.QGroupBox('Unknown orientation: index without a seed')
+        unknownRow = QtWidgets.QHBoxLayout(unknown)
+        unknownRow.addWidget(self.autoIndexButton)
+        unknownRow.addWidget(label('Uses the cell, centring and propagation vector, and the peaks in the table (collect them '
+                                   'in the 3D viewer).  The UB in use is replaced only if you choose it.'))
+        unknownRow.addStretch(1)
+        outer.addWidget(unknown)
 
         self.peaks = []
         self.refined = None
@@ -1419,18 +1980,491 @@ class UBTab(QtWidgets.QWidget):
                                   'Double-click a row to see that peak in the 3D viewer, if\n'
                                   'one is open.')
         self.peakTable.cellDoubleClicked.connect(self.showInViewer)
+        self.peakTable.itemChanged.connect(self._tickChanged)
 
         self.report = QtWidgets.QPlainTextEdit()
         self.report.setReadOnly(True)
         self.report.setFont(monospace())
         self.report.setLineWrapMode(QtWidgets.QPlainTextEdit.NoWrap)
         split = QtWidgets.QSplitter(QtCore.Qt.Vertical)
-        split.addWidget(self.peakTable)
+        tableBox = QtWidgets.QWidget()
+        tableLayout = QtWidgets.QVBoxLayout(tableBox)
+        tableLayout.setContentsMargins(0, 0, 0, 0)
+        tableLayout.addLayout(self.filterRow)
+        tableLayout.addWidget(self.peakTable, 1)
+        split.addWidget(tableBox)
         split.addWidget(self.report)
         outer.addWidget(split, 1)
 
+    def _buildPredict(self):
+        box = QtWidgets.QGroupBox('Predict from the UB, then check')
+        row = QtWidgets.QHBoxLayout(box)
+        self.predictButton = QtWidgets.QPushButton('Predict the reflections')
+        self.predictButton.setToolTip(
+            'Every reflection the lattice centring allows, and every satellite G + k and\n'
+            'G - k of each propagation vector typed on the Sample tab, that the loaded files\n'
+            'reach: on the detector and within the A3 scan.  They go into the table as\n'
+            '"predicted", not ticked.  Predicting again replaces the predicted rows and keeps\n'
+            'the collected peaks.  Needs a UB.')
+        self.measureButton = QtWidgets.QPushButton('Check reflections')
+        self.measureButton.setToolTip(
+            'Look for each predicted peak in the data, inside a sphere of the radius given\n'
+            'round the prediction and nowhere else.  Found: signal to noise high enough, the\n'
+            'centre inside the sphere and not at its edge, enough of the sphere measured.\n'
+            'Found lattice reflections are ticked; found satellites are not (a wrong k would\n'
+            'pull the UB), tick them yourself.  The reason a peak was not found is the tooltip\n'
+            'of its status.')
+        self.limits = [spin(0, 0, 99, 1, None, 56) for _ in 'hkl']
+        for w in self.limits:
+            w.setSpecialValueText('none')
+            w.setToolTip('Largest |index| predicted along this axis; none = no limit.')
+        self.radius = spin(0.12, 0.02, 1.0, 0.01, 3, 70)
+        self.radius.setToolTip('Radius (1/AA) of the sphere round a prediction in which its peak is looked\n'
+                               'for.  Default 0.12: four voxels of 0.03, several times what the UB of\n'
+                               'the tutorial data is off by, and well below half the distance between\n'
+                               'neighbouring reflections (0.35 along c*).  Larger when the UB is rough.')
+        self.minSN = spin(6.0, 1.0, 1000.0, 0.5, 1, 70)
+        self.minSN.setToolTip('Signal over noise a peak needs to count as found.  In 3000 spheres of pure\n'
+                              'noise it was 2.2 at the median and 5.1 at most; 6 keeps a margin.')
+        self.settingsDialog = QtWidgets.QDialog(self)
+        self.settingsDialog.setWindowTitle('Predict and check: settings')
+        form = QtWidgets.QFormLayout(self.settingsDialog)
+        holder = QtWidgets.QWidget()
+        holderBox = QtWidgets.QHBoxLayout(holder)
+        holderBox.setContentsMargins(0, 0, 0, 0)
+        for w in self.limits:
+            holderBox.addWidget(w)
+        form.addRow('|h| |k| |l| up to', holder)
+        form.addRow('radius (1/AA)', self.radius)
+        form.addRow('S/N at least', self.minSN)
+        self.settingsButton = QtWidgets.QPushButton('Settings...')
+        self.settingsButton.setToolTip('The largest |h| |k| |l|, the radius and the S/N for Predict and Check.\n'
+                                       'The defaults suit most data.  The same values are used when peaks are\n'
+                                       'collected in the 3D viewer.')
+        self.settingsButton.clicked.connect(self.openSettings)
+        self.plotButton = QtWidgets.QPushButton('Check against the lattice')
+        self.plotButton.setToolTip('The planner\'s map with the reflections on it: the region the loaded files measured (blue),\n'
+                                   'the Al/Cu rings if ticked, and the rows the "show" buttons let through: open circle =\n'
+                                   'predicted, not checked; dot at the measured position with a line to the prediction =\n'
+                                   'found; open square at the prediction = not found; satellites orange.')
+        self.plotButton.clicked.connect(self.plotReflections)
+        self.cutsButton = QtWidgets.QPushButton('Show cuts')
+        self.cutsButton.setToolTip('Select up to 6 rows in the table.  Three cuts through the volume round each: along Q,\n'
+                                   'across Q in the horizontal plane, and vertical (length 2 x 2 radius, summed over a\n'
+                                   'third of the radius).  Dashed = predicted place, solid = where it is now.  Click in a\n'
+                                   'panel to put the reflection there along that direction: the row becomes found,\n'
+                                   '"by hand", ticked, and Check reflections leaves it alone.')
+        self.cutsButton.clicked.connect(self.showCuts)
+        self.filterRow = QtWidgets.QHBoxLayout()
+        self.filterRow.addWidget(label('show'))
+        self.filterButtons = {}
+        for name in ('all', 'found', 'not found', 'in use'):
+            button = QtWidgets.QRadioButton(name)
+            button.setChecked(name == 'all')
+            button.toggled.connect(self.applyFilter)
+            self.filterButtons[name] = button
+            self.filterRow.addWidget(button)
+        self.filterRow.addStretch(1)
+        self.predictButton.clicked.connect(self.predictReflections)
+        self.measureButton.clicked.connect(self.measurePositions)
+        row.addWidget(self.predictButton)
+        row.addWidget(self.measureButton)
+        row.addWidget(self.plotButton)
+        row.addWidget(self.cutsButton)
+        row.addWidget(self.settingsButton)
+        row.addStretch(1)
+        return box
+
+    def showCuts(self):
+        """Three cuts and three maps through the volume round each selected row; a click moves the row in that panel's directions."""
+        table = self.peakTable
+        rows = [self.peaks[table.item(r, 0).data(QtCore.Qt.UserRole)] for r in sorted({i.row() for i in table.selectedIndexes()})]
+        rows = [p for p in rows if p.get('state')]
+        if self.main.ds is None or not rows or len(rows) > 6:
+            errorBox(self, APP_NAME, 'Select one to six predicted or checked rows in the table first (%d now).' % len(rows))
+            return
+        intensity, centres, _voxel = self.volume()
+        data = np.asarray(intensity, dtype=float)
+        steps = [float(c[1] - c[0]) for c in centres]
+        radius, step = self.radius.value(), min(steps)
+        t = np.arange(-2 * radius, 2 * radius + 0.5 * step, step)
+        tube = np.arange(-0.5 * radius / 3.0, 0.5 * radius / 3.0 + 0.5 * step, step)
+        z = np.array([0.0, 0.0, 1.0])
+
+        def look(c0, dirs, grids, keep):
+            pts = (c0 + grids[0][:, None, None, None] * dirs[0] + grids[1][None, :, None, None] * dirs[1]
+                   + grids[2][None, None, :, None] * dirs[2])
+            index = [np.rint((pts[..., a] - centres[a][0]) / steps[a]).astype(int) for a in range(3)]
+            ok = np.all([(index[a] >= 0) & (index[a] < len(centres[a])) for a in range(3)], axis=0)
+            values = np.where(ok, data[tuple(np.clip(index[a], 0, len(centres[a]) - 1) for a in range(3))], np.nan)
+            return np.nansum(values, axis=tuple(range(keep, 3)))
+
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle('Cuts round the selected reflections: click where the peak is')
+        dialog.resize(1000, 460 * len(rows) + 90)
+        box = QtWidgets.QVBoxLayout(dialog)
+        box.addWidget(label('Click in a cut to put the peak there (along that direction), in a map to put it there in both.'))
+        canvas = Canvas(dialog, 10.0, 4.6 * len(rows))
+        box.addWidget(canvas, 1)
+        axes = np.atleast_2d(canvas.figure.subplots(2 * len(rows), 3))
+        hkls = [' '.join('%.3g' % v for v in p['hkl']) if p.get('hkl') is not None else '?' for p in rows]
+        panels, marks = {}, {}
+        for r, p in enumerate(rows):
+            c0 = np.asarray(p['q'] if p['state'] == 'found' else p.get('qpred', p['q']), dtype=float)
+            along = c0 / np.linalg.norm(c0)
+            across = np.cross(z, along)
+            across = across / np.linalg.norm(across) if np.linalg.norm(across) > 1e-6 else np.array([1.0, 0.0, 0.0])
+            names = {'a': ('along Q', along), 'c': ('across Q', across), 'v': ('vertical', z)}
+            for k, (keys, keep) in enumerate((('acv', 1), ('cav', 1), ('vac', 1), ('acv', 2), ('avc', 2), ('cva', 2))):
+                dirs = [names[x][1] for x in keys]
+                shown = dirs[:keep]
+                ax = axes[2 * r + (keep == 2), k % 3]
+                grids = (t, t if keep == 2 else tube, tube)
+                curve = look(c0, dirs, grids, keep)
+                coords = lambda q, c0=c0, shown=shown: [float((np.asarray(q) - c0) @ d) for d in shown]
+                where = coords(p['q']) if p['state'] == 'found' else [0.0] * keep
+                if keep == 1:
+                    ax.plot(t, curve, '-', color='0.3', lw=0.8)
+                    ax.axvline(coords(p.get('qpred', c0))[0], color='tab:blue', ls='--', lw=0.9)
+                    marks[ax] = ax.axvline(where[0], color='tab:red', lw=0.9)
+                    ax.set_xlabel(names[keys[0]][0] + ' (1/AA)', fontsize=7)
+                else:
+                    ax.pcolormesh(t, t, curve.T, cmap='Greys', shading='nearest')
+                    ax.plot(*[[v] for v in coords(p.get('qpred', c0))], '+', color='tab:blue', ms=9)
+                    marks[ax] = ax.plot([where[0]], [where[1]], 'o', mfc='none', mec='tab:red', ms=8)[0]
+                    ax.set_xlabel(names[keys[0]][0], fontsize=7)
+                    ax.set_ylabel(names[keys[1]][0], fontsize=7)
+                ax.tick_params(labelsize=7)
+                panels[ax] = (p, c0, shown, coords)
+            axes[2 * r, 1].set_title(hkls[r] + '  ' + p['state'], fontsize=8)
+
+        def click(event):
+            if event.inaxes not in panels or event.xdata is None or (canvas.toolbar and canvas.toolbar.mode):
+                return
+            p, c0, shown, _coords = panels[event.inaxes]
+            target = np.array([event.xdata, event.ydata][:len(shown)], dtype=float)
+            q = np.asarray(p['q'], dtype=float)
+            D = np.array(shown)
+            self.moveByHand(p, q + np.linalg.solve(D @ D.T, target - D @ (q - c0)) @ D)
+            for a, (other, _c, _s, coords) in panels.items():
+                if other is p:
+                    v = coords(p['q'])
+                    marks[a].set_xdata([v[0]] * 2) if len(v) == 1 else marks[a].set_data([v[0]], [v[1]])
+            axes[2 * rows.index(p), 1].set_title(hkls[rows.index(p)] + '  found', fontsize=8)
+            canvas.draw()
+        canvas.canvas.mpl_connect('button_press_event', click)
+        close = QtWidgets.QPushButton('Close')
+        close.clicked.connect(dialog.accept)
+        box.addWidget(close)
+        self._cutRows, self._cutAxes, self._cutDialog = rows, axes, dialog
+        dialog.show()
+
+    def moveByHand(self, peak, q):
+        """The row is where the user put it: found, "by hand", ticked; Check leaves it alone."""
+        self._readPeakTable()
+        q = [float(v) for v in q]
+        peak.update(q=q, length=float(np.linalg.norm(q)), a3=self._a3Of(q), state='found', method='by hand', clicked=True,
+                    status='rejected' if peak.get('satellite') else 'accepted', reason='', residual=None,
+                    distance=float(np.linalg.norm(np.asarray(q) - np.asarray(peak.get('qpred', q)))))
+        self._fillPeakTable()
+
+    def openSettings(self):
+        self.settingsDialog.show()
+        self.settingsDialog.raise_()
+
+    def plotReflections(self):
+        """The planner's map (light, the measured region of the loaded files, the Al/Cu rings if ticked) with the rows the filter lets through on it."""
+        rows = [self.peaks[self.peakTable.item(r, 0).data(QtCore.Qt.UserRole)] for r in range(self.peakTable.rowCount())
+                if not self.peakTable.isRowHidden(r)]
+        rows = [p for p in rows if p.get('state')]
+        if self.main.ds is None or not rows:
+            errorBox(self, APP_NAME, 'Predict the reflections first (and apply a UB); there is nothing to check.')
+            return None
+        df = self.main.ds[0]
+        qMin, qMax = dmccore.qRange(df.twoTheta, df.Ki)
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle('Reflections in the scattering plane')
+        dialog.resize(900, 720)
+        box = QtWidgets.QVBoxLayout(dialog)
+        canvas = Canvas(dialog, 8.5, 7.0)
+        box.addWidget(canvas, 1)
+        ax = canvas.figure.subplots()
+        first = True
+        for lo, hi in dmccore.mergeSegments(self.main.plannerTab.measuredSegments()):
+            sx, sy = dmccore.sweptRegion(qMin, qMax, df.Ki, lo, hi)
+            if sx.size:
+                ax.fill(sx, sy, color='tab:blue', alpha=0.16, lw=0, zorder=0, label='measured (loaded files)' if first else '_nolegend_')
+                first = False
+        theta = np.linspace(0, 2 * np.pi, 361)
+        for radius, style in ((qMin, ':'), (qMax, '-')):
+            ax.plot(radius * np.cos(theta), radius * np.sin(theta), style, color='0.6', lw=0.8, zorder=0)
+        for box_, metal, short, colour in ((self.maskAl, 'aluminium', 'Al', 'tab:purple'), (self.maskCu, 'copper', 'Cu', 'tab:brown')):
+            if box_.isChecked():
+                for _n, hkl, q in UB.powderRings([metal], maxQ=qMax):
+                    if q >= qMin:
+                        ax.plot(q * np.cos(theta), q * np.sin(theta), '--', color=colour, lw=0.6, zorder=1)
+                        ax.annotate(self.main.plannerTab.ringName((short, hkl, q, colour)), (q * 0.7071, q * 0.7071), fontsize=6, color=colour)
+        plane = self.main.sampleTab.projectionInUse()
+        if plane is None:
+            ax.set_title('no projection vectors on the Sample tab: no lattice drawn', fontsize=8)
+        else:   # the lattice in the plane of P1 and P2 (as in copy 5), dashed and light under the marks, inside the map
+            axes = [(np.asarray(df.sample.UB, dtype=float) @ np.asarray(v, dtype=float))[:2] for v in plane]
+            spacing = abs(axes[0][0] * axes[1][1] - axes[0][1] * axes[1][0]) / max(np.linalg.norm(axes[0]), np.linalg.norm(axes[1]), 1e-9)
+            n = min(int(np.ceil(qMax / max(spacing, 1e-3))) + 1, 40)
+            for fixed in range(-n, n + 1):
+                for axis in (0, 1):     # the line fixed*axes[axis] + t*axes[1-axis], cut where it leaves the map (|Q| = qMax)
+                    c, d = fixed * axes[axis], axes[1 - axis]
+                    disc = (c @ d) ** 2 - (d @ d) * (c @ c - qMax ** 2)
+                    if disc > 0:
+                        xy = c[:, None] + np.outer(d, (-(c @ d) + np.array([-1.0, 1.0]) * np.sqrt(disc)) / (d @ d))
+                        ax.plot(xy[0], xy[1], '--', color='0.72', lw=0.5, zorder=1)
+            ax.plot([], [], '--', color='0.72', lw=0.5, label='lattice')
+        for p in rows:
+            colour = 'tab:orange' if p.get('satellite') else 'tab:green'
+            predicted = p.get('qpred', p['q'])
+            if p['state'] == 'found':
+                found = p['q']
+                ax.plot([found[0], predicted[0]], [found[1], predicted[1]], '-', color='0.4', lw=0.6, zorder=2)
+                ax.plot(found[0], found[1], 'o', color=colour, ms=5, zorder=3)
+                if len(rows) <= 40 and p.get('hkl') is not None:
+                    ax.annotate(' '.join('%.3g' % v for v in p['hkl']), found[:2], color='0.25', fontsize=6, xytext=(4, 3),
+                                textcoords='offset points')
+            else:
+                ax.plot(predicted[0], predicted[1], 's' if p['state'] == 'not found' else 'o', mfc='none',
+                        mec='tab:red' if p['state'] == 'not found' else '0.45', ms=5, zorder=3)
+        for text, marker, face, colour in (('found', 'o', 'tab:green', 'tab:green'), ('found satellite', 'o', 'tab:orange', 'tab:orange'),
+                                           ('not found', 's', 'none', 'tab:red'), ('not checked', 'o', 'none', '0.45')):
+            ax.plot([], [], marker, mfc=face, mec=colour, color=colour, label=text)
+        ax.set_xlabel(r'$Q_x$ (1/$\mathrm{\AA}$)')
+        ax.set_ylabel(r'$Q_y$ (1/$\mathrm{\AA}$)')
+        ax.set_aspect('equal')
+        ax.legend(loc='upper left', bbox_to_anchor=(1.02, 1.0), frameon=True, facecolor='white', edgecolor='0.7')
+        row = QtWidgets.QHBoxLayout()
+        row.addStretch(1)
+        close = QtWidgets.QPushButton('Close')
+        close.clicked.connect(dialog.accept)
+        row.addWidget(close)
+        box.addLayout(row)
+        self._plotAxes = ax
+        self._plotDialog = dialog
+        dialog.show()
+        return ax
+
+    def ticked(self):
+        """How many reflections (one per hkl) the Integrate tab takes from this table."""
+        once = set()
+        for row in range(self.peakTable.rowCount()):
+            item = self.peakTable.item(row, 0)
+            hkl = self.peaks[item.data(QtCore.Qt.UserRole)].get('hkl')
+            if hkl is not None and item.checkState() == QtCore.Qt.Checked:
+                once.add(tuple(round(float(v), 4) for v in hkl))
+        return len(once)
+
+    def predictSettings(self):
+        return {'radius': self.radius.value(), 'sn': self.minSN.value(), 'limits': [w.value() for w in self.limits]}
+
+    def setPredictSettings(self, d):
+        self.radius.setValue(float(d.get('radius', 0.12)))
+        self.minSN.setValue(float(d.get('sn', 6.0)))
+        for w, v in zip(self.limits, list(d.get('limits', [])) + [0, 0, 0]):
+            w.setValue(int(v))
+
+    def _a3Of(self, q):
+        df = self.main.ds[0]
+        a3 = UB.braggA3(q, float(df.Ki), side=UB.detectorSide(df))
+        if a3 is not None:
+            middle = 0.5 * (min(float(np.min(d.A3)) for d in self.main.ds) + max(float(np.max(d.A3)) for d in self.main.ds))
+            a3 += 360.0 * float(np.round((middle - a3) / 360.0))
+        return a3
+
+    def _ubInUse(self):
+        """The UB of the data, or None after saying what to do."""
+        sample = self.main.sampleTab
+        if self.main.ds is None:
+            errorBox(self, APP_NAME, 'Load some files first.')
+        elif not sample.ubApplied:
+            errorBox(self, APP_NAME, 'There is no UB to predict from: apply one from two reflections on the '
+                     'Sample tab, or press "Index without a seed" after collecting peaks.')
+        elif sample.cellOnData():
+            errorBox(self, APP_NAME, sample.cellOnData())
+        else:
+            return np.asarray(self.main.ds[0].sample.UB, dtype=float)
+        return None
+
+    def _kindOf(self, hkl, vectors, allowed):
+        """('main', 0, 0), or ('+k of (h k l)', +1 or -1, number of the vector) for a satellite."""
+        if all(abs(v - round(v)) < 1e-6 for v in hkl):
+            return 'main', 0, 0
+        for number, vector in enumerate(vectors, start=1):
+            for sign in (1, -1):
+                parent = [int(round(v - sign * c)) for v, c in zip(hkl, vector)]
+                if np.allclose(np.add(parent, sign * np.asarray(vector, dtype=float)), hkl, atol=1e-6) \
+                        and allowed(*parent):
+                    return ('%sk%s of (%d %d %d)' % ('+' if sign > 0 else '-', number if len(vectors) > 1 else '',
+                                                    parent[0], parent[1], parent[2]), sign, number)
+        return 'satellite', 1, 1
+
+    def _ubSig(self):
+        sample = self.main.ds[0].sample
+        return np.r_[np.ravel(np.asarray(sample.UB, dtype=float)), np.ravel(np.asarray(sample.unitCell, dtype=float))]
+
+    def _sameUB(self, sig):
+        now = self._ubSig()
+        return sig is not None and sig.shape == now.shape and bool(np.allclose(sig, now, rtol=1e-9, atol=1e-12))
+
+    def _tickChanged(self, item):
+        """A tick or untick the user makes on a predicted/measured row is kept, by (hkl, kind)."""
+        if self._filling or item.column() != 0 or item.data(QtCore.Qt.UserRole) is None:
+            return
+        if hasattr(self.main, 'integrateTab'):
+            self.main.integrateTab.showCount()
+        peak = self.peaks[item.data(QtCore.Qt.UserRole)]
+        if peak.get('state') and peak.get('hkl') is not None:
+            if not self._ticks:
+                self._ticksSig = self._ubSig()
+            self._ticks[(tuple(peak['hkl']), peak['kind'])] = item.checkState() == QtCore.Qt.Checked
+
+    def predictReflections(self):
+        ub = self._ubInUse()
+        if ub is None:
+            return False
+        if self._ticks and not self._sameUB(self._ticksSig):
+            self._ticks = {}                     # the UB or the cell changed other than by Apply refined
+        self._readPeakTable()
+        allRings = UB.powderRings(maxQ=2.0 * float(self.main.ds[0].Ki))
+        vectors = self.propagationVector() or []
+        centring = self.centring.currentText()
+        limits = [w.value() for w in self.limits]
+        try:
+            with Busy(self.main, 'predicting the reflections'):
+                hkls = Integration.visibleReflections(self.main.ds, ub, centring, vectors or None)
+        except Exception:
+            reportException(self, 'Prediction')
+            return False
+        rows = []
+        have = {tuple(round(float(v), 4) for v in p['hkl']) for p in self.peaks
+                if p.get('clicked') and p.get('hkl') is not None}
+        for hkl in hkls:
+            if any(lim and abs(v) > lim + 1e-9 for v, lim in zip(hkl, limits)):
+                continue
+            if tuple(round(float(v), 4) for v in hkl) in have:
+                continue                          # a clicked row has this reflection already
+            kind, sign, number = self._kindOf(hkl, vectors, UB.CENTRING[centring])
+            q = ub @ np.asarray(hkl, dtype=float)
+            rows.append({'q': [float(v) for v in q], 'qpred': [float(v) for v in q],
+                         'hkl': [float(v) for v in hkl] if sign else [int(v) for v in hkl],
+                         'intensity': None, 'voxels': None, 'length': float(np.linalg.norm(q)),
+                         'a3': self._a3Of(q), 'status': 'rejected', 'method': 'predicted',
+                         'ring': UB.ringAt(float(np.linalg.norm(q)), allRings, 0.05),
+                         'residual': None, 'satellite': sign, 'vector': number, 'state': 'predicted',
+                         'kind': kind, 'reason': '', 'snr': None, 'distance': None})
+        for r in rows:
+            if self._ticks.get((tuple(r['hkl']), r['kind'])):
+                r['status'] = 'accepted'
+        self.peaks = [p for p in self.peaks if not p.get('state') or p.get('clicked')] + rows
+        self.refined = None
+        self.applyRefinedButton.setEnabled(False)
+        self._fillPeakTable()
+        self.report.setPlainText('%d reflections predicted (%d satellites) within the reach of the loaded files.\n'
+                                 'Press "Check reflections" to look for them.'
+                                 % (len(rows), sum(1 for r in rows if r['satellite'])))
+        self.statusMessage.emit('%d reflections predicted' % len(rows))
+        self._rowsSig = self._ubSig()
+        return True
+
+    def volume(self):
+        """The binned volume, kept while the files, the sample height, the 2theta zero and the voxel stay the same."""
+        ds, vectors = self.main.ds, self.propagationVector()
+        key = (tuple(d.fileName for d in ds), tuple(float(d.sampleOffsetZ) for d in ds),
+               tuple(float(d.twoThetaOffset) for d in ds), repr(vectors),
+               tuple(float(c) for c in np.ravel(ds[0].sample.unitCell)))
+        if self._volume is None or self._volume[0] != key:
+            self._volume = (key,) + tuple(UB.binVolume(ds, vectors))
+        return self._volume[1:]
+
+    def measurePositions(self):
+        rows = [p for p in self.peaks if p.get('state') and not p.get('clicked')]
+        if not rows or self.main.ds is None:
+            errorBox(self, APP_NAME, 'Predict the reflections first.')
+            return
+        self._readPeakTable()
+        note = ''
+        if not self._sameUB(self._rowsSig):
+            if not self.predictReflections():
+                return
+            rows = [p for p in self.peaks if p.get('state') and not p.get('clicked')]
+            note = 'The UB or the cell changed since the rows were predicted: predicted again first.' + chr(10)
+        df = self.main.ds[0]
+        allRings = UB.powderRings(maxQ=2.0 * float(df.Ki))
+        materials = [name for box, name in ((self.maskAl, 'aluminium'), (self.maskCu, 'copper')) if box.isChecked()]
+        try:
+            with Busy(self.main, 'measuring the positions'):
+                intensity, centres, _voxel = self.volume()
+                rings = UB.powderRings(materials, maxQ=2.0 * float(df.Ki)) if materials else None
+                answers = UB.measurePositions(intensity, centres, [p['qpred'] for p in rows], self.radius.value(),
+                                              self.minSN.value(), rings=rings)
+        except Exception:
+            reportException(self, 'Measuring the positions')
+            return
+        lost = []
+        for p, a in zip(rows, answers):
+            p.update(state='found' if a['found'] else 'not found', reason=a['reason'], snr=a['snr'],
+                     distance=a['distance'], q=a['q'], length=float(np.linalg.norm(a['q'])),
+                     intensity=a['intensity'], voxels=a['voxels'], a3=self._a3Of(a['q']), residual=None,
+                     ring=UB.ringAt(float(np.linalg.norm(a['q'])), allRings, 0.05),
+                     status='accepted' if a['found'] and not p['satellite'] else 'rejected')
+            wish = self._ticks.get((tuple(p['hkl']), p['kind']))
+            if wish is not None:
+                p['status'] = 'accepted' if wish and a['found'] else 'rejected'
+                if wish and not a['found']:
+                    lost.append('(%s) %s' % (' '.join('%.3g' % v for v in p['hkl']), p['kind']))
+            if p['ring']:
+                p['status'] = 'rejected'          # on a powder line: never ticked by Check
+        taken = {tuple(p['hkl']) for p in rows if p['status'] == 'accepted'}
+        for p in self.peaks:
+            if not p.get('state') and p.get('hkl') is not None and tuple(p['hkl']) in taken:
+                p['status'] = 'rejected'          # a reflection goes into the refinement once
+        self.refined = None
+        self.applyRefinedButton.setEnabled(False)
+        self._fillPeakTable()
+        self.report.setPlainText(note + self.measureReport(rows) + (chr(10) + 'Ticked by you, not found now, so unticked: ' + ', '.join(lost) if lost else ''))
+        self.statusMessage.emit('%d of %d predicted peaks found' % (sum(p['state'] == 'found' for p in rows), len(rows)))
+
+    def measureReport(self, rows):
+        found = [p for p in rows if p['state'] == 'found']
+        lines = ['predicted %d, found %d, not found %d' % (len(rows), len(found), len(rows) - len(found))]
+        for reason in ('no data here', 'too weak', 'at the edge', 'on a powder line'):
+            count = sum(1 for p in rows if p['state'] == 'not found' and p['reason'] == reason)
+            if count:
+                lines.append('   not found, %s: %d' % (reason, count))
+        radius = self.radius.value()
+        median = float(np.median([p['distance'] for p in found])) if found else None
+        if median is not None:
+            lines.append('median distance measured - predicted: %.4f 1/AA (radius %.3f)' % (median, radius))
+        # the strong ones: the lattice reflections with data, the lower-|Q| half (form factor)
+        mains = sorted((p for p in rows if not p['satellite'] and p['reason'] != 'no data here'),
+                       key=lambda p: p['length'])
+        strong = mains[:max(1, len(mains) // 2)]
+        if (strong and sum(p['state'] == 'found' for p in strong) < 0.5 * len(strong)) or \
+                (median is not None and median > 0.5 * radius):
+            lines.append('WARNING: the UB or the radius is off (fewer than half of the %d strong lattice '
+                         'reflections found, or the median distance is above half the radius).' % len(strong))
+        return '\n'.join(lines)
+
+    def applyFilter(self, *_):
+        mode = next(name for name, button in self.filterButtons.items() if button.isChecked())
+        for row in range(self.peakTable.rowCount()):
+            item = self.peakTable.item(row, 0)
+            state = self.peaks[item.data(QtCore.Qt.UserRole)].get('state')
+            show = {'all': True, 'found': state == 'found', 'not found': state == 'not found',
+                    'in use': item.checkState() == QtCore.Qt.Checked}[mode]
+            self.peakTable.setRowHidden(row, not show)
+
     def dataReplaced(self):
         """New files: the peaks and any refined UB belonged to the old ones."""
+        self._volume = None
+        self._ticks = {}
+        self._undo = []
         self.peaks = []
         self.refined = None
         self.applyRefinedButton.setEnabled(False)
@@ -1438,18 +2472,89 @@ class UBTab(QtWidgets.QWidget):
 
     def geometryChanged(self):
         """The height or the zero moved: every position found before is stale."""
+        self._volume = None
+        self._undo = []
         self.peaks = []
         self.refined = None
         self.applyRefinedButton.setEnabled(False)
         self._fillPeakTable()
         self.report.setPlainText('The geometry changed: find the peaks again.')
 
-    def indexedText(self, count):
+    def indexedText(self, _count=None):
+        count = sum(1 for p in self.peaks if p.get('hkl') is not None)
         text = 'indexed %d of %d with the current UB' % (count, len(self.peaks))
         if self.peaks and count < 0.5 * len(self.peaks):
             text += ('\nLess than half: either most of what was found is not this lattice (satellites,\n'
                      'a second grain, rings) or the UB is too far off for the tolerance.')
         return text
+
+    def addClicked(self, q):
+        """A peak clicked in the 3D viewer: measured round q with the radius and S/N above, indexed, and
+        added -- or, within the radius of a row already there, that row measured again.
+        Returns (found, text)."""
+        ds = self.main.ds
+        if ds is None:
+            return False, 'load files first'
+        q = np.asarray(q, dtype=float)
+        self._readPeakTable()
+        try:
+            with Busy(self.main, 'measuring the clicked peak'):
+                intensity, centres, _voxel = self.volume()
+                gaps = [(np.linalg.norm(np.asarray(p['q']) - q), p['q']) for p in self.peaks if p.get('state') == 'found']
+                others = [g[1] for g in gaps if 0.03 < g[0] < 2.5 * self.radius.value()]    # rows near it share the voxels
+                a = UB.measurePositions(intensity, centres, [q] + others, self.radius.value(), self.minSN.value())[0]
+        except Exception:
+            reportException(self, 'Measuring the clicked peak')
+            return False, 'measuring failed'
+        if not a['found']:
+            return False, 'not found: ' + a['reason']
+        vectors = self.propagationVector() or []
+        allowed = UB.CENTRING[self.centring.currentText()]
+        tmp = {'q': a['q'], 'status': 'accepted'}
+        if self.main.sampleTab.ubApplied and not self.main.sampleTab.cellOnData():
+            UB.indexPeaks(ds[0].sample.UB, [tmp], self.indexTolerance.value(), self.centring.currentText(),
+                          self.propagationVector())
+        hkl = tmp.get('hkl')
+        kind = '' if hkl is None else self._kindOf(hkl, vectors, allowed)[0]
+        near = next((p for p in self.peaks if hkl is not None and p.get('hkl') is not None
+                     and np.allclose(p['hkl'], hkl, atol=1e-4) and (p.get('kind') or kind) == kind), None)
+        allRings = UB.powderRings(maxQ=2.0 * float(ds[0].Ki))
+        length = float(np.linalg.norm(a['q']))
+        row = {'q': a['q'], 'qpred': a['q'], 'hkl': hkl, 'intensity': a['intensity'], 'voxels': a['voxels'],
+               'length': length, 'a3': self._a3Of(a['q']), 'status': 'new' if hkl is None else 'rejected' if tmp.get('satellite') else 'accepted',
+               'method': 'clicked', 'ring': UB.ringAt(length, allRings, 0.05), 'residual': tmp.get('residual'),
+               'satellite': tmp.get('satellite') or 0, 'vector': tmp.get('vector') or 0, 'state': 'found',
+               'clicked': True, 'kind': kind,
+               'reason': '', 'snr': a['snr'], 'distance': a['distance']}
+        if near is None:
+            self._undo.append((row, None))
+            self.peaks.append(row)
+        else:
+            self._undo.append((near, dict(near)))
+            row['status'] = near['status'] if tmp.get('satellite') else row['status']
+            near.update(row)
+            row = near
+        if hkl is not None:
+            for p in self.peaks:       # one reflection once: the other rows with this index stay out of Refine
+                if p is not row and p.get('hkl') is not None and np.allclose(p['hkl'], hkl, atol=1e-4) \
+                        and p.get('state') in (None, 'predicted', 'not found'):
+                    p['status'] = 'rejected'
+        self._fillPeakTable()
+        return True, 'clicked peak %s, S/N %.0f' % (
+            'not indexed' if hkl is None else '(%s)' % ' '.join('%.3g' % v for v in hkl), a['snr'])
+
+    def undoClicked(self):
+        """Take back the last click: its row, or the row as it was before."""
+        if not self._undo:
+            return False
+        row, old = self._undo.pop()
+        if old is None:
+            self.peaks = [p for p in self.peaks if p is not row]
+        else:
+            row.clear()
+            row.update(old)
+        self._fillPeakTable()
+        return True
 
     def addPeak(self, q, hkl=None):
         """A peak picked by hand, from the 3D viewer."""
@@ -1469,6 +2574,7 @@ class UBTab(QtWidgets.QWidget):
 
     def _fillPeakTable(self):
         table = self.peakTable
+        self._filling = True
         table.setSortingEnabled(False)
         table.setRowCount(len(self.peaks))
         for row, peak in enumerate(self.peaks):
@@ -1489,9 +2595,21 @@ class UBTab(QtWidgets.QWidget):
                 text = '' if value is None else fmt % value
                 table.setItem(row, column, NumericItem(text, -1e30 if value is None else value))
             table.setItem(row, len(values) + 1, QtWidgets.QTableWidgetItem(peak.get('ring', '')))
+            status = QtWidgets.QTableWidgetItem('by hand' if peak.get('method') == 'by hand' else peak.get('state') or '')
+            status.setToolTip(peak.get('reason') or '')
+            table.setItem(row, len(values) + 2, status)
+            table.setItem(row, len(values) + 3, QtWidgets.QTableWidgetItem(peak.get('kind') or ''))
+            for column, (key, fmt) in enumerate((('snr', '%.1f'), ('distance', '%.4f')), start=len(values) + 4):
+                value = peak.get(key)
+                table.setItem(row, column, NumericItem('' if value is None else fmt % value,
+                                                       -1e30 if value is None else value))
         table.resizeColumnsToContents()
         table.setSortingEnabled(True)
+        self._filling = False
+        self.applyFilter()
         self.main.viewerTab.peaksChanged()
+        if hasattr(self.main, 'integrateTab'):
+            self.main.integrateTab.showCount()
 
     def showInViewer(self, row, _column):
         """Open the 3D viewer tab on the slice holding the peak of this row."""
@@ -1554,7 +2672,7 @@ class UBTab(QtWidgets.QWidget):
     def indexPeaks(self):
         ds = self.main.ds
         if ds is None or not self.peaks:
-            errorBox(self, APP_NAME, 'Find peaks first.')
+            errorBox(self, APP_NAME, 'Collect some peaks first.')
             return
         if not self.main.sampleTab.ubApplied:
             errorBox(self, APP_NAME, 'Indexing needs a UB: apply one from two reflections on the Sample tab, '
@@ -1567,6 +2685,10 @@ class UBTab(QtWidgets.QWidget):
         self._readPeakTable()
         count = UB.indexPeaks(ds[0].sample.UB, self.peaks, self.indexTolerance.value(),
                               self.centring.currentText(), self.propagationVector())
+        for p in self.peaks:
+            if p.get('clicked'):
+                p['kind'] = '' if p['hkl'] is None else self._kindOf(
+                    p['hkl'], self.propagationVector() or [], UB.CENTRING[self.centring.currentText()])[0]
         self._fillPeakTable()
         self.report.setPlainText(self.indexedText(count))
         self.statusMessage.emit('%d peaks indexed' % count)
@@ -1576,7 +2698,7 @@ class UBTab(QtWidgets.QWidget):
         height they give."""
         ds = self.main.ds
         if ds is None or not self.peaks:
-            errorBox(self, APP_NAME, 'Find and index peaks first.')
+            errorBox(self, APP_NAME, 'Collect and index peaks first.')
             return
         self._readPeakTable()
         df = ds[0]
@@ -1683,7 +2805,7 @@ class UBTab(QtWidgets.QWidget):
         "propagation vector" of "also refine" does together with the UB."""
         ds = self.main.ds
         if ds is None or not self.peaks or not self.main.sampleTab.ubApplied:
-            errorBox(self, APP_NAME, 'Refining a propagation vector needs peaks that are indexed: find peaks, '
+            errorBox(self, APP_NAME, 'Refining a propagation vector needs peaks that are indexed: collect peaks, '
                      'get a UB, and index with a starting value of the vector first.')
             return
         if not self.main.sampleTab.typedVectors():
@@ -1708,6 +2830,25 @@ class UBTab(QtWidgets.QWidget):
                                            + [self.indexedText(count)]))
         self.statusMessage.emit('propagation vector refined')
 
+    def _chooseUB(self, old, new):
+        """The fit values of the UB in use and of the new one side by side; True when the new one is chosen."""
+        rows = [p for p in self.peaks if p.get('status') != 'rejected' and p.get('state') not in ('predicted', 'not found')]
+        columns = []
+        for ub in (old, np.asarray(new, dtype=float)):
+            trial = [{'q': p['q']} for p in rows]
+            count = UB.indexPeaks(ub, trial, self.indexTolerance.value(), self.centring.currentText(), self.propagationVector())
+            residual = [t['residual'] for t in trial if t['hkl'] is not None]
+            cell = 2 * np.pi * np.sqrt(np.diag(np.linalg.inv(ub.T @ ub)))
+            columns.append(('%d of %d' % (count, len(rows)), '%.4f' % float(np.sqrt(np.mean(np.square(residual)))) if residual else '-',
+                            ' '.join('%.3f' % c for c in cell)))
+        turn = np.linalg.svd(np.asarray(new, dtype=float) @ np.linalg.inv(old))
+        angle = float(np.degrees(np.arccos(np.clip((np.trace(turn[0] @ turn[2]) - 1) / 2, -1, 1))))
+        text = '\n'.join(['%-22s%-24s%s' % ('', 'current UB', 'new UB')] + [
+            '%-22s%-24s%s' % (name, columns[0][i], columns[1][i])
+            for i, name in enumerate(('reflections indexed', 'rms residual (1/AA)', 'cell a b c (AA)'))] +
+            ['', 'angle between the two orientations: %.2f deg' % angle])
+        return choiceBox(self, APP_NAME, text, 'Use the new UB', 'Keep the current UB')
+
     def autoIndex(self):
         """The orientation from the cell and the peaks, with no reflection named."""
         ds = self.main.ds
@@ -1715,14 +2856,9 @@ class UBTab(QtWidgets.QWidget):
             errorBox(self, APP_NAME, 'Load some files first.')
             return
         if not self.peaks:
-            self.findPeaks()
-            if not self.peaks:
-                return
-        sample = self.main.sampleTab
-        if sample.ubApplied and not confirmBox(
-                self, APP_NAME, 'The UB in use is ' + (sample.ubSource or 'applied') + '.\n\nIndexing without a '
-                'seed replaces it, possibly by another of the equivalent settings of the lattice.\n\nReplace it?'):
+            errorBox(self, APP_NAME, 'Collect some peaks first: "Collect peaks" in the 3D viewer puts them in this table.')
             return
+        sample = self.main.sampleTab
         self._readPeakTable()
         cell = sample.unitCell()
         try:
@@ -1737,6 +2873,9 @@ class UBTab(QtWidgets.QWidget):
                      % (' '.join('%g' % c for c in cell), self.centring.currentText(), found['message']))
             self.report.setPlainText('index without a seed: ' + found['message'])
             return
+        if sample.ubApplied and not self._chooseUB(np.asarray(ds[0].sample.UB, dtype=float), found['ub']):
+            self.report.setPlainText('index without a seed: ' + found['message'] + '\nThe current UB was kept.')
+            return
         try:
             if sample.p1Edit.text().strip() and sample.p2Edit.text().strip():
                 p1, p2 = parseVector(sample.p1Edit.text()), parseVector(sample.p2Edit.text())
@@ -1746,9 +2885,11 @@ class UBTab(QtWidgets.QWidget):
         except Exception:
             reportException(self, 'Applying the UB')
             return
+        sample.projection = ([float(v) for v in p1], [float(v) for v in p2])
         sample.ubApplied = True
         sample.ubSource = 'indexed without a seed: ' + found['message']
         sample.checkLines = []
+        self.peaks = [p for p in self.peaks if not p.get('state') or p.get('clicked')]
         count = UB.indexPeaks(found['ub'], self.peaks, self.indexTolerance.value(),
                               self.centring.currentText(), self.propagationVector())
         self.refined = None
@@ -1756,9 +2897,10 @@ class UBTab(QtWidgets.QWidget):
         self._fillPeakTable()
         self.report.setPlainText('\n'.join([
             'index without a seed: ' + found['message'],
+            'Predict again with the new UB.',
             'built on (%g %g %g) and (%g %g %g); which of the equivalent settings of the lattice this is'
             % (tuple(found['pair'][0]) + tuple(found['pair'][1])),
-            'is arbitrary. View along (%g %g %g) and (%g %g %g).' % (tuple(p1) + tuple(p2)),
+            'is arbitrary. Projection vectors (%g %g %g) and (%g %g %g).' % (tuple(p1) + tuple(p2)),
             self.indexedText(count),
             '', 'Next: Refine UB, then look at the predicted peaks in the 3D viewer.']))
         sample.describe()
@@ -1768,12 +2910,17 @@ class UBTab(QtWidgets.QWidget):
     def refineUB(self):
         ds = self.main.ds
         if ds is None or not self.peaks:
-            errorBox(self, APP_NAME, 'Find and index peaks first.')
+            errorBox(self, APP_NAME, 'Collect and index peaks first.')
             return
         self._readPeakTable()
         satellites = self.useSatellites.isChecked()
         used = [p for p in self.peaks if p.get('hkl') is not None and p.get('status') != 'rejected'
+                and p.get('state') not in ('predicted', 'not found')
                 and (satellites or not p.get('satellite'))]
+        measured = {tuple(p['hkl']) for p in used if p.get('state')}
+        used = [p for p in used if p.get('state') or tuple(p['hkl']) not in measured]   # one hkl once
+        seen = set()
+        used = [p for p in used if not p.get('state') or not (tuple(p['hkl']) in seen or seen.add(tuple(p['hkl'])))]
         if len(used) < 2:
             errorBox(self, APP_NAME, 'A UB needs at least two indexed reflections; %d are ticked.'
                      % len(used))
@@ -1861,11 +3008,15 @@ class UBTab(QtWidgets.QWidget):
         ds = self.main.ds
         if ds is None or self.refined is None:
             return
+        self._readPeakTable()
         try:
             h1 = parseVector(self.main.sampleTab.hkl1Edit.text())
             h2 = parseVector(self.main.sampleTab.hkl2Edit.text())
-            p1 = parseVector(self.main.sampleTab.p1Edit.text()) if self.main.sampleTab.p1Edit.text().strip() else h1
-            p2 = parseVector(self.main.sampleTab.p2Edit.text()) if self.main.sampleTab.p2Edit.text().strip() else h2
+            use = self.main.sampleTab.projectionInUse()
+            p1 = parseVector(self.main.sampleTab.p1Edit.text()) if self.main.sampleTab.p1Edit.text().strip() \
+                else (list(use[0]) if use is not None else h1)
+            p2 = parseVector(self.main.sampleTab.p2Edit.text()) if self.main.sampleTab.p2Edit.text().strip() \
+                else (list(use[1]) if use is not None else h2)
         except ValueError as exc:
             errorBox(self, APP_NAME, str(exc))
             return
@@ -1875,10 +3026,12 @@ class UBTab(QtWidgets.QWidget):
         except Exception:
             reportException(self, 'Applying the UB')
             return
-        self.main.sampleTab.setUnitCell(self.refined['cell'])
+        # before the cell is set: its signal refreshes the label and rewrites vectors when there is no UB
+        self.main.sampleTab.projection = ([float(v) for v in p1], [float(v) for v in p2])
         self.main.sampleTab.ubApplied = True
         self.main.sampleTab.ubSource = ('refined from %d reflections (rms %.4f 1/AA)'
                                         % (self.refined['count'], self.refined['fit']['rms']))
+        self.main.sampleTab.setUnitCell(self.refined['cell'])
         if self.refinedK:
             self.propagation.setText(self.refinedK)
         self.refinedK = None
@@ -1902,6 +3055,9 @@ class UBTab(QtWidgets.QWidget):
                 + self.report.toPlainText())
         elif self.peaks:
             self.indexPeaks()
+        if self._ticks:
+            self._ticksSig = self._ubSig()       # ticks survive Apply refined
+        self.report.appendPlainText('\nThe UB changed: predict and check again.')
 
 
 # --------------------------------------------------------------------------- #
@@ -1935,6 +3091,7 @@ class IntegrateTab(QtWidgets.QWidget):
         self.ub = None
         self.region = {}
         self._build()
+        self.showCount()
 
     def _build(self):
         outer = QtWidgets.QVBoxLayout(self)
@@ -1951,6 +3108,7 @@ class IntegrateTab(QtWidgets.QWidget):
         self.fromTyped = QtWidgets.QRadioButton('typed')
         self.fromTyped.setToolTip('The reflections typed in the field to the right.')
         self.fromPeaks.setChecked(True)
+        self.countLabel = label('')
         self.sourceGroup = QtWidgets.QButtonGroup(self)
         self.typedEdit = QtWidgets.QPlainTextEdit()
         self.typedEdit.setPlaceholderText('1 1 0; 0 0 6')
@@ -1964,6 +3122,7 @@ class IntegrateTab(QtWidgets.QWidget):
         for w in (self.fromPeaks, self.fromReach, self.fromTyped):
             self.sourceGroup.addButton(w)
             row.addWidget(w)
+        row.addWidget(self.countLabel)
         row.addStretch(1)
         grid.addLayout(row, 0, 0)
         grid.addWidget(self.typedEdit, 0, 1, 4, 1)
@@ -2006,18 +3165,25 @@ class IntegrateTab(QtWidgets.QWidget):
         self.shell = spin(Integration.SHELL, 1.05, 10.0, 0.1, 2, 70)
         self.shell.setToolTip('Outer edge of the background shell of the ellipsoid, in units of\n'
                               'the radii.  The box and the profile take no notice of it.')
-        row = QtWidgets.QHBoxLayout()
-        row.addWidget(label('region (1/AA):'))
-        for text, w in (('radial', self.radial), ('transverse', self.transverse),
-                        ('vertical', self.vertical), ('shell', self.shell)):
-            row.addWidget(pair(text, w))
+        self.settingsDialog = QtWidgets.QDialog(self)
+        self.settingsDialog.setWindowTitle('Integrate: settings')
+        form = QtWidgets.QFormLayout(self.settingsDialog)
+        for text, w in (('radial (1/AA)', self.radial), ('transverse (1/AA)', self.transverse),
+                        ('vertical (1/AA)', self.vertical), ('shell', self.shell)):
+            form.addRow(text, w)
         self.solidAngleBox = QtWidgets.QCheckBox('solid angle')
         self.solidAngleBox.setToolTip('Weight every pixel by its solid angle, cos^3 of its elevation.\n'
                                       'The vanadium normalization takes the solid angle out together\n'
                                       'with the efficiency; this puts it back.  Nothing in the\n'
                                       'scattering plane, 2.3 % at the edge of the detector.')
         self.solidAngleBox.setChecked(True)
-        row.addWidget(self.solidAngleBox)
+        form.addRow(self.solidAngleBox)
+        self.settingsButton = QtWidgets.QPushButton('Settings...')
+        self.settingsButton.setToolTip('The region round a reflection (radial, transverse, vertical, in 1/AA), the shell\n'
+                                       'of the ellipsoid and the solid angle.  The defaults suit most data.')
+        self.settingsButton.clicked.connect(self.openSettings)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self.settingsButton)
         row.addStretch(1)
         grid.addLayout(row, 2, 0)
 
@@ -2043,7 +3209,9 @@ class IntegrateTab(QtWidgets.QWidget):
                                   'plotted against the temperature or field of the file.  An order\n'
                                   'parameter, or a peak followed through a transition.')
         self.seriesAlong = QtWidgets.QComboBox()
-        self.seriesAlong.addItems(['temperature', 'field', 'file'])
+        self.seriesAlong.addItems(['temperature', 'field', 'file number', 'file', 'typed'])
+        self.seriesAlong.setToolTip('file number: the scan number in the file name.  file: the order of the files.\n'
+                                    'typed: the values typed in the Series dialog of the Files tab.')
         self.seriesReference = QtWidgets.QComboBox()
         self.seriesReference.addItems(['reference: lowest', 'reference: highest', 'no reference'])
         self.seriesReference.setToolTip('profile, intArea and adaptive need to know where a peak is and how\n'
@@ -2084,15 +3252,28 @@ class IntegrateTab(QtWidgets.QWidget):
                                     'integrate again.')
         self.a3SetButton.clicked.connect(self.setA3Width)
         self.a3ClearButton = QtWidgets.QPushButton('clear')
-        self.a3ClearButton.setToolTip('Forget the A3 half-widths set for single reflections and integrate again.')
+        self.a3ClearButton.setToolTip('Forget the A3 half-widths and the centres set for single reflections and\n'
+                                      'integrate again.')
         self.a3ClearButton.clicked.connect(self.clearA3Widths)
         self.a3Widths = {}
+        self.centreButton = QtWidgets.QPushButton('set centre by hand (click)')
+        self.centreButton.setCheckable(True)
+        self.centreButton.setToolTip('For data that show a reflection beside its prediction.  While pressed, a\n'
+                                     'click in the rocking curve of the selected reflection puts its A3 centre\n'
+                                     'there, and a click in one of the pictures under it the two coordinates\n'
+                                     'that picture shows; then it integrates again.  Esc or a second press ends\n'
+                                     'it; "clear" forgets the centres.  Not for the ellipsoid.')
+        self.centres = {}
+        escape = QtWidgets.QShortcut(QtGui.QKeySequence(QtCore.Qt.Key_Escape), self)
+        escape.setContext(QtCore.Qt.WidgetWithChildrenShortcut)
+        escape.activated.connect(lambda: self.centreButton.setChecked(False))
         row = QtWidgets.QHBoxLayout()
         row.addWidget(self.narrowBox)
         row.addSpacing(20)
         row.addWidget(pair('A3 half-width (deg)', self.a3Half))
         row.addWidget(self.a3SetButton)
         row.addWidget(self.a3ClearButton)
+        row.addWidget(self.centreButton)
         self.compareButton = QtWidgets.QPushButton('every method on selected')
         self.compareButton.setToolTip('Integrate the selected reflection with all five methods and list the\n'
                                       'results in the report, to see what the choice of method does.')
@@ -2133,6 +3314,7 @@ class IntegrateTab(QtWidgets.QWidget):
         self.table.cellDoubleClicked.connect(self.showInViewer)
         self.table.itemSelectionChanged.connect(self._replot)
         self.canvas = Canvas(self, 5.0, 3.5)
+        self.canvas.canvas.mpl_connect('button_press_event', self._centreClick)
 
         self.report = QtWidgets.QPlainTextEdit()
         self.report.setReadOnly(True)
@@ -2194,6 +3376,13 @@ class IntegrateTab(QtWidgets.QWidget):
                 once.append(hkl)
         return once
 
+    def openSettings(self):
+        self.settingsDialog.show()
+        self.settingsDialog.raise_()
+
+    def showCount(self):
+        self.countLabel.setText('%d reflections ticked in the UB tab' % self.main.ubTab.ticked())
+
     def integrate(self):
         ds = self.main.ds
         if ds is None:
@@ -2214,12 +3403,25 @@ class IntegrateTab(QtWidgets.QWidget):
                      'the UB tab, or choose another list.')
             return
         ub = np.array(ds[0].sample.UB, dtype=float)
+        # the regions are centred on UB hkl: a UB that misses the checked peaks puts every region beside its peak
+        found = [p for p in self.main.ubTab.peaks if p.get('state') == 'found' and not p.get('satellite') and p.get('hkl') is not None]
+        miss = float(np.median([np.linalg.norm(np.asarray(p['q'], float) - ub @ np.asarray(p['hkl'], float)) for p in found])) if found else 0.0
+        if miss > 0.015 and not choiceBox(self, APP_NAME, 'The UB misses the checked reflections by %.3f 1/Å (median of %d).\n'
+                                          'Refine the UB (with cell) and apply it first?' % (miss, len(found)), 'Integrate anyway', 'Cancel'):
+            return
         method = self.method()
         region = {'radial': self.radial.value(), 'transverse': self.transverse.value(),
                   'vertical': self.vertical.value(), 'solidAngle': self.solidAngleBox.isChecked(),
-                  'narrow': self.narrowBox.isChecked(), 'a3Widths': dict(self.a3Widths) or None}
+                  'narrow': self.narrowBox.isChecked(), 'a3Widths': dict(self.a3Widths) or None,
+                  'centres': dict(self.centres) or None}
         started = datetime.datetime.now()
         isSeries = self.seriesBox.isChecked()
+        along, typed = self.seriesAlong.currentText(), None
+        if isSeries and along == 'typed':
+            if not (self.main.series or {}).get('values'):
+                errorBox(self, APP_NAME, 'Type the values first: Files tab, "Series...", along "typed".')
+                return
+            along, typed = self.main.series['parameter'], self.main.series['values']
         byMethod = {}
         try:
             with Busy(self.main, 'integrating %d reflections' % len(hkls)):
@@ -2227,7 +3429,7 @@ class IntegrateTab(QtWidgets.QWidget):
                     reference = {0: 'lowest', 1: 'highest', 2: None}[self.seriesReference.currentIndex()]
                     for name in (self.METHODS if self.allMethodsBox.isChecked() else (method,)):
                         byMethod[name] = Integration.series(
-                            ds, ub, hkls, parameter=self.seriesAlong.currentText(), method=name,
+                            ds, ub, hkls, parameter=along, values=typed, method=name,
                             reference=reference, shell=self.shell.value(),
                             centring=self.main.ubTab.centring.currentText(), **region)
                     results = byMethod[method]
@@ -2261,7 +3463,7 @@ class IntegrateTab(QtWidgets.QWidget):
                         row[name] = row[name] * self.scale
         self.results, self.ub, self.region = results, ub, region
         self.hkls = [list(h) for h in hkls]
-        self.isSeries, self.seriesByMethod = isSeries, byMethod
+        self.isSeries, self.seriesByMethod, self.along = isSeries, byMethod, along
         source = self.sourceGroup.checkedButton().text()
         count = dict((name, sum(1 for r in results if name in Integration.flags(r)))
                      for name in ('edgeA3', 'edgeDetector', 'masked', 'onRing', 'neighbour', 'badFit'))
@@ -2269,6 +3471,7 @@ class IntegrateTab(QtWidgets.QWidget):
         self.summary = [
             'intensities           : counts per monitor of %g' % self.scale,
             'window drawn in       : %d   (a neighbour kept out; %d set by hand)' % (narrowed, len(self.a3Widths)),
+            'centre by hand        : %d' % len(self.centres),
             'reflections asked for : %d   (%s)' % (len(hkls), source),
             'integrated            : %d   (%s; %d results in %d files)' % (len(done), method, len(results), len(ds)),
             'not reachable         : %d   (at this wavelength)' % missing[0],
@@ -2289,14 +3492,14 @@ class IntegrateTab(QtWidgets.QWidget):
             taken = sum(1 for r in results if r.get('fromReference'))
             self.summary[1:1] = [
                 'series along          : %s, %d values from %s to %s' % (
-                    self.seriesAlong.currentText(), len(values),
+                    self.along, len(values),
                     '%g' % values[0] if values else '-', '%g' % values[-1] if values else '-'),
                 'reference             : %s' % (os.path.basename(str(results[0].get('referenceFile') or ''))
                                                 or 'none' if results else 'none'),
                 'centre from reference : %d results (the peak could not be located there)' % taken]
             if len(values) < len(ds):
                 self.summary.insert(2, '   NOTE: %d files share a %s; they are plotted at the same place'
-                                    % (len(ds) - len(values), self.seriesAlong.currentText()))
+                                    % (len(ds) - len(values), self.along))
         self.report.setPlainText('\n'.join(self.summary))
         self._fillTable()
         self.statusMessage.emit('%d of %d reflections integrated' % (len(done), len(hkls)))
@@ -2332,6 +3535,7 @@ class IntegrateTab(QtWidgets.QWidget):
 
     def _flagText(self, row):
         names = Integration.flags(row) + (['narrowed'] if row.get('narrowed') else [])
+        names += ['centre by hand'] if any(r.get('centreByHand') for r in row['behind']) else []
         if len(row['behind']) > 1:
             names.append('chi2 between files %.2f' % row['chi2'])
         elif row['behind'][0].get('chi2') is not None:
@@ -2385,7 +3589,7 @@ class IntegrateTab(QtWidgets.QWidget):
         """The rocking curve of the selected row, one per file behind it."""
         self.canvas.clear()
         self._layout(True)
-        self.curves = []
+        self.curves, self._clickAxes = [], {}
         row = self._selected()
         ds = self.main.ds
         if row is None or ds is None:
@@ -2429,6 +3633,7 @@ class IntegrateTab(QtWidgets.QWidget):
                                                    left=0.075, right=0.985, top=0.975, bottom=0.11)
             ax = self.canvas.figure.add_subplot(grid[0, :])
             self._drawRegion([self.canvas.figure.add_subplot(grid[1, i]) for i in range(3)], views)
+        self._clickAxes[ax] = ('a3', None)
         notes = []
         for index, (result, a3, profile, sigma, window) in enumerate(self.curves):
             notes.append(self._drawAnatomy(ax, result, (a3, profile, sigma, window), 'C%d' % (index % 10),
@@ -2527,6 +3732,7 @@ agree within their errors the choice does not matter.</p>
                   ('a3Height', 'a3', 'height', 'summed over its columns'))
         names = {'a3': 'A3 (deg)', 'twoTheta': '|2theta| (deg)', 'height': 'height on detector (mm)'}
         for ax, (name, across, along, title) in zip(axes, panels):
+            self._clickAxes[ax] = (across, along)
             image = np.asarray(views[name], dtype=float) * self.scale
             if name != 'detector':
                 image = image.T
@@ -2689,10 +3895,29 @@ agree within their errors the choice does not matter.</p>
         self.integrate()
 
     def clearA3Widths(self):
-        if self.a3Widths:
-            self.a3Widths = {}
+        if self.a3Widths or self.centres:
+            self.a3Widths, self.centres = {}, {}
             if self.results:
                 self.integrate()
+
+    def _centreClick(self, event):
+        """While the button is pressed, a click puts the centre of the selected reflection there."""
+        names, row = getattr(self, '_clickAxes', {}).get(event.inaxes), self._selected()
+        if not self.centreButton.isChecked() or names is None or event.xdata is None or row is None \
+                or self.canvas.toolbar.mode:
+            return
+        key = Integration._key(row['hkl'])
+        centre = list(self.centres.get(key, (None, None, None)))
+        side = -1.0 if 'twoTheta' in names and row['behind'][0]['region']['centre'][1] < 0 else 1.0
+        for name, value in zip(names, (event.xdata, event.ydata)):
+            if name is not None:
+                centre[('a3', 'twoTheta', 'height').index(name)] = float(value) * {'a3': 1.0, 'twoTheta': side, 'height': 1e-3}[name]
+        self.centres[key] = tuple(centre)
+        self.integrate()
+        match = [i for i in range(self.table.rowCount())
+                 if Integration._key(self.rows[self.table.item(i, 0).data(QtCore.Qt.UserRole)]['hkl']) == key]
+        if match:
+            self.table.selectRow(match[0])
 
     def _plotSeries(self, row):
         """Left: the rocking curves of the selected reflection in every file,
@@ -2701,10 +3926,11 @@ agree within their errors the choice does not matter.</p>
         from matplotlib import cm
         figure = self.canvas.figure
         left, right = figure.add_subplot(121), figure.add_subplot(122)
+        self._clickAxes[left] = ('a3', None)
         values = [result['x'] for result, _a, _p, _s, _w in self.curves]
         finite = [v for v in values if np.isfinite(v)]
         low, high = (min(finite), max(finite)) if finite else (0.0, 1.0)
-        along = self.seriesAlong.currentText()
+        along = self.along
         unit = {'temperature': 'K', 'field': 'T'}.get(along, '')
         for result, a3, profile, sigma, window in self.curves:
             shade = cm.coolwarm(0.5 if high == low or not np.isfinite(result['x']) else (result['x'] - low) / (high - low))
@@ -2774,8 +4000,11 @@ agree within their errors the choice does not matter.</p>
             if self.isSeries and not path.lower().endswith('.int'):
                 # two shapes: a line per reflection and file, and a line per
                 # file with a pair of columns per reflection, for plotting
-                header = json.dumps(self.main.provenance(series=self.seriesAlong.currentText(),
-                                                         method=self.results[0]['method'], **self.region), indent=1)
+                # the hkl keys of what was set by hand as text: JSON keys are strings
+                region = dict(self.region, **dict((name, dict(('%g %g %g' % k, v) for k, v in self.region[name].items()))
+                                                  for name in ('a3Widths', 'centres') if self.region.get(name)))
+                header = json.dumps(self.main.provenance(series=self.along,
+                                                         method=self.results[0]['method'], **region), indent=1)
                 written = Integration.writeSeries(path, self.results, header=header)
                 wide = os.path.splitext(path)[0] + '_wide' + (os.path.splitext(path)[1] or '.txt')
                 files = Integration.writeSeries(wide, self.results, wide=True, header=header)
@@ -2849,6 +4078,19 @@ class PlannerTab(QtWidgets.QWidget):
         # quiet no-op rather than an AttributeError out of a slot.
         self.qMin, self.qMax, self.branch = 0.0, 0.0, 0.0
         self.hklMax = (0, 0, 0)
+        #: the Ki of the last compute: the file's, or the one of the typed wavelength
+        self.Ki = None
+        self.typed = False
+        self.nominal = False
+        self.used = {}
+        self.wavelengthUsed = 0.0
+        self.wavelengthSource = 'from the file'
+        #: cell, p1, p2 follow the Sample tab until something is typed here
+        self.follow = True
+        self._filling = False
+        self._snapshot = None
+        self._wasStale = False
+        self._ringCache = None
         self._build()
 
     def _build(self):
@@ -2856,6 +4098,66 @@ class PlannerTab(QtWidgets.QWidget):
 
         panel = QtWidgets.QWidget()
         side = QtWidgets.QVBoxLayout(panel)
+
+        box = QtWidgets.QGroupBox('orientation')
+        grid = QtWidgets.QGridLayout(box)
+        self.orientCombo = noWheel(QtWidgets.QComboBox())
+        self.orientCombo.addItems(['UB of the data', 'cell and projection vectors'])
+        self.orientCombo.setToolTip(
+            'UB of the data: the loaded files, with the UB of the Sample tab (without one: its\n'
+            'cell and plane, as a nominal orientation).\n\n'
+            'cell and projection vectors: the cell, p1 and p2 typed below.  No files are needed;\n'
+            'with files the detector range and radius are theirs.  Nothing is marked as measured\n'
+            'and no region can be sent.')
+        grid.addWidget(pair('orientation from', self.orientCombo), 0, 0)
+        self.typedBox = QtWidgets.QWidget()
+        typed = QtWidgets.QGridLayout(self.typedBox)
+        typed.setContentsMargins(0, 0, 0, 0)
+        self.cellEdits = []
+        defaults = [5.0, 5.0, 5.0, 90.0, 90.0, 90.0]
+        for i, name in enumerate(['a (AA)', 'b (AA)', 'c (AA)', 'alpha (deg)', 'beta (deg)', 'gamma (deg)']):
+            w = noWheel(spin(defaults[i], 0.0001, 10000.0, 0.01, 4, 90))
+            self.cellEdits.append(w)
+            typed.addWidget(pair(name, w), i // 3, i % 3)
+        self.p1Edit = QtWidgets.QLineEdit('')
+        self.p2Edit = QtWidgets.QLineEdit('')
+        for edit, example in ((self.p1Edit, '1 1 0'), (self.p2Edit, '0 0 1')):
+            edit.setPlaceholderText('e.g. %s' % example)
+        typed.addWidget(pair('p1 (HKL)', self.p1Edit), 2, 0, 1, 2)
+        typed.addWidget(pair('p2 (HKL)', self.p2Edit), 2, 2)
+        self.fromSampleButton = QtWidgets.QPushButton('from the Sample tab')
+        self.fromSampleButton.setToolTip('Fill the cell, p1 and p2 from the Sample tab (p1 and p2 there, or\n'
+                                         'else the two reflections) and follow it again.  With files loaded it\n'
+                                         'also clears a typed wavelength.')
+        self.fromSampleButton.clicked.connect(self._fromSampleTab)
+        typed.addWidget(self.fromSampleButton, 3, 0)
+        self.a3Shift = noWheel(spin(0.0, -720.0, 720.0, 1.0, 2, 90))
+        self.a3Shift.setToolTip('Added to every A3 of the list.  Without it p1 is perpendicular to the beam at\n'
+                                'A3 = 0 (it reflects at shift - theta), so the zero is arbitrary.  To match the\n'
+                                'instrument, add to the shift the difference between the A3 where a reflection was\n'
+                                'found and the A3 in the list.  p1 x p2 is taken to point up (use -p2 if it points down).')
+        typed.addWidget(pair('A3 shift (deg)', self.a3Shift), 3, 1, 1, 2)
+        self.sourceLabel = label('from the Sample tab')
+        typed.addWidget(self.sourceLabel, 4, 0, 1, 3)
+        for w in self.cellEdits:
+            w.valueChanged.connect(self._typedHere)
+        for w in (self.p1Edit, self.p2Edit):
+            w.textChanged.connect(self._typedHere)
+        grid.addWidget(self.typedBox, 1, 0)
+        self.wavelengthEdit = QtWidgets.QLineEdit('')
+        self.wavelengthEdit.setPlaceholderText('type it')
+        self.wavelengthEdit.setFixedWidth(90)
+        self.wavelengthEdit.setToolTip('Empty: the wavelength of the first loaded file.  Typed: used instead of the\n'
+                                       'file\'s everywhere in the planner (search, map, drag, report), in both\n'
+                                       'orientation modes.  With no usable file it must be typed.')
+        grid.addWidget(pair('wavelength (AA)', self.wavelengthEdit), 2, 0)
+        for w in self.cellEdits + [self.a3Shift]:
+            w.valueChanged.connect(self._boxesChanged)
+        for w in (self.p1Edit, self.p2Edit, self.wavelengthEdit):
+            w.textChanged.connect(self._boxesChanged)
+        self.orientCombo.currentIndexChanged.connect(self._orientChanged)
+        self._orientChanged()
+        side.addWidget(box)
 
         box = QtWidgets.QGroupBox('A3 range to measure')
         grid = QtWidgets.QGridLayout(box)
@@ -2933,11 +4235,19 @@ class PlannerTab(QtWidgets.QWidget):
         grid.addWidget(pair('plane tol.', self.planeTol), 1, 0, 1, 2)
         grid.addWidget(self.labelBox, 2, 0, 1, 2)
         grid.addWidget(self.ringBox, 3, 0, 1, 2)
+        self.alRings = QtWidgets.QCheckBox('Al rings')
+        self.cuRings = QtWidgets.QCheckBox('Cu rings')
+        for ringBox, metal in ((self.alRings, 'aluminium'), (self.cuRings, 'copper')):
+            ringBox.setToolTip('Draw the powder lines of %s (UB.powderRings) inside the reachable |Q|: as\n'
+                           'dashed circles on the map, as lines where |Q| is an axis.  The report lists them\n'
+                           'and marks the reflections within %g 1/AA of a line.' % (metal, RING_TOLERANCE))
         grid.addWidget(self.shadeBox, 4, 0, 1, 2)
+        grid.addWidget(self.alRings, 5, 0)
+        grid.addWidget(self.cuRings, 5, 1)
         side.addWidget(box)
         for w in (self.viewCombo,):
             w.currentIndexChanged.connect(self._replot)
-        for w in (self.labelBox, self.ringBox, self.shadeBox, self.showMeasured):
+        for w in (self.labelBox, self.ringBox, self.shadeBox, self.showMeasured, self.alRings, self.cuRings):
             w.toggled.connect(self._replot)
         self.planeTol.valueChanged.connect(self._replot)
         for w in (self.a3Start, self.a3Stop):
@@ -2968,7 +4278,7 @@ class PlannerTab(QtWidgets.QWidget):
         scroll = QtWidgets.QSplitter(QtCore.Qt.Vertical)
         scroll.addWidget(controls)
         scroll.addWidget(self.report)
-        scroll.setSizes([420, 380])
+        scroll.setSizes([525, 275])
         scroll.setMinimumWidth(300)
 
         split = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
@@ -2976,7 +4286,7 @@ class PlannerTab(QtWidgets.QWidget):
         self.canvas = Canvas(self, 8.0, 5.0)
         split.addWidget(self.canvas)
         split.setStretchFactor(1, 1)
-        split.setSizes([420, 1000])
+        split.setSizes([630, 1000])
         outer.addWidget(split)
         self._dragFrom = None
         self.canvas.canvas.mpl_connect('button_press_event', self._pressed)
@@ -3000,14 +4310,219 @@ class PlannerTab(QtWidgets.QWidget):
         self.df = None
         self.qMin, self.qMax, self.branch = 0.0, 0.0, 0.0
         self.hklMax = (0, 0, 0)
+        self.Ki = None
+        self.typed = False
+        self._ringCache, self._snapshot, self._wasStale = None, None, False
         self.report.setPlainText('')
         self.canvas.clear()
         self.canvas.draw()
+        self._wavelengthHint()
+
+    def usableFile(self):
+        """The first file when it is a single-crystal scan (what compute and _computeTyped accept), else None."""
+        ds = getattr(self.main, 'ds', None)
+        if ds is None:
+            return None
+        df = ds[0]
+        return df if str(getattr(df, 'fileType', '')).lower() == 'singlecrystal' else None
+
+    def _wavelengthHint(self):
+        text = 'type it'
+        df = self.usableFile()
+        if df is not None:
+            try:
+                text = '%.4f from the file' % float(df.wavelength)
+            except Exception:
+                pass
+        self.wavelengthEdit.setPlaceholderText(text)
+        metrics = self.wavelengthEdit.fontMetrics()
+        advance = metrics.horizontalAdvance(text) if hasattr(metrics, 'horizontalAdvance') else metrics.width(text)
+        self.wavelengthEdit.setFixedWidth(max(90, advance + 24))
+
+    def _orientChanged(self, *_args):
+        self.typedBox.setEnabled(self.orientCombo.currentIndex() == 1)
+        if self.orientCombo.currentIndex() == 1 and self.follow and hasattr(self.main, 'sampleTab'):
+            self._fill()
+
+    def _setFollow(self, on):
+        self.follow = bool(on)
+        self.sourceLabel.setText('from the Sample tab' if self.follow else 'typed here')
+
+    def _typedHere(self, *_args):
+        if not self._filling:
+            self._setFollow(False)
+
+    def _boxState(self):
+        return (tuple(w.value() for w in self.cellEdits), self.p1Edit.text(), self.p2Edit.text(),
+                self.a3Shift.value(), self.wavelengthEdit.text().strip())
+
+    def isStale(self):
+        """Typed mode only: have the boxes changed since Compute?"""
+        return bool(self.typed and self._snapshot is not None and self._boxState() != self._snapshot)
+
+    def _boxesChanged(self, *_args):
+        if not self.typed:
+            return
+        stale = self.isStale()
+        if stale != self._wasStale:
+            self._wasStale = stale
+            if self.reflections:
+                self._report([])
+            if stale:
+                self.statusMessage.emit('the boxes changed since Compute: the map and the list show the old values')
+
+    def sampleChanged(self, *_args):
+        if self.follow:
+            self._fill()
+
+    def _fill(self):
+        """Cell, p1 and p2 from the Sample tab; filling is not typing."""
+        tab = self.main.sampleTab
+        self._filling = True
+        try:
+            for w, v in zip(self.cellEdits, tab.unitCell()):
+                w.setValue(float(v))
+            p1, p2 = self._sampleVectors()
+            self.p1Edit.setText(p1)
+            self.p2Edit.setText(p2)
+        finally:
+            self._filling = False
+
+    def _sampleVectors(self):
+        """p1 and p2 as text: the Sample tab's boxes, else the vectors in use there, else HKL1 and HKL2."""
+        tab = self.main.sampleTab
+        use = tab.projectionInUse()
+        out = []
+        for i, (box, hkl) in enumerate(((tab.p1Edit, tab.hkl1Edit), (tab.p2Edit, tab.hkl2Edit))):
+            if box.text().strip():
+                out.append(box.text().strip())
+            elif use is not None:
+                out.append(' '.join('%g' % round(float(v), 4) for v in use[i]))
+            else:
+                out.append(hkl.text().strip())
+        return out
+
+    def _fromSampleTab(self):
+        self._setFollow(True)
+        self._fill()
+        if self.usableFile() is not None:
+            self.wavelengthEdit.clear()
+
+    def _search(self, sample, twoTheta, Ki, radius, branch, limit=False):
+        """(qMin, qMax, hklMax, reflections), or None after saying why not. Sets nothing."""
+        try:
+            with Busy(self.main, 'computing reachable reflections'):
+                qMin, qMax = dmccore.qRange(twoTheta, Ki)
+                # the search range follows from the shell and the cell, so
+                # every reflection that can be reached is found and none of
+                # reciprocal space is swept pointlessly
+                hklMax = dmccore.hklBounds(sample, qMax)
+                count = float(np.prod([2.0 * b + 1.0 for b in hklMax]))
+                if limit and count > MAX_INDICES:
+                    errorBox(self, APP_NAME, 'The search would run over %.0f indices (HKL up to +-%d, +-%d, +-%d), '
+                             'more than %d: is the wavelength or the cell mistyped?'
+                             % ((count,) + tuple(hklMax) + (MAX_INDICES,)))
+                    return None
+                reflections = dmccore.reachableReflections(
+                    sample, Ki, qMin, qMax, radius=radius,
+                    hklMax=hklMax, a3Branch=branch)
+        except Exception:
+            reportException(self, 'Planning')
+            return None
+        return qMin, qMax, hklMax, reflections
+
+    def _typedWavelength(self):
+        """(True, the number or None for an empty box), or (False, None) after an error box."""
+        text = self.wavelengthEdit.text().strip()
+        if not text:
+            return True, None
+        try:
+            value = float(text)
+        except ValueError:
+            value = float('nan')
+        if np.isfinite(value) and value > 0.0 and np.isfinite(2.0 * np.pi / value):
+            return True, value
+        errorBox(self, APP_NAME, 'The wavelength must be a positive number in AA, or empty to take the '
+                 'file\'s.\n\nGot "%s".' % text)
+        return False, None
+
+    def _computeTyped(self):
+        """The planner from the cell, p1 and p2 typed here: with no usable file, or with the
+        detector range and radius of the first file; the wavelength typed, or the file's.
+        Nothing of the tab is changed unless every step succeeds."""
+        ds = self.main.ds
+        cell = [w.value() for w in self.cellEdits]
+        ok, typedWavelength = self._typedWavelength()
+        if not ok:
+            self.reset()
+            return
+        try:
+            p1, p2 = parseVector(self.p1Edit.text()), parseVector(self.p2Edit.text())
+            problem = projectionProblem(cell, p1, p2)
+            if problem:
+                raise ValueError(problem)
+        except ValueError as exc:
+            errorBox(self, APP_NAME, 'The scattering plane cannot be taken from the cell and p1, p2 of the '
+                     'planner:\n\n%s' % exc)
+            self.reset()
+            return
+        df = ds[0] if ds is not None else None
+        usable = self.usableFile() is not None
+        note = '' if df is None or usable else (
+            '%s is a %s file: it is ignored here, as if no file were loaded.'
+            % (os.path.basename(df.fileName), getattr(df, 'fileType', 'unknown')))
+        if typedWavelength is not None:
+            wavelength, Ki, source = typedWavelength, 2.0 * np.pi / typedWavelength, 'typed'
+        elif usable:
+            wavelength, Ki, source = float(df.wavelength), df.Ki, 'from the file'
+        else:
+            errorBox(self, APP_NAME, 'There is no usable file: type the wavelength (AA).' + ('\n\n' + note if note else ''))
+            self.reset()
+            return
+        if usable:
+            twoTheta, radius = df.twoTheta, df.radius
+        else:
+            twoTheta, radius = dmccore.defaultTwoTheta(), dmccore.DEFAULT_RADIUS
+        try:
+            from DMCpy import Sample
+            template = df.sample if usable else Sample.Sample(*cell, projectionVector1=[1, 0, 0],
+                                                              projectionVector2=[0, 1, 0])
+            sample = nominalSample(template, cell, p1, p2, a3Shift=self.a3Shift.value())
+        except Exception as exc:
+            errorBox(self, APP_NAME, 'The scattering plane cannot be taken from the cell and p1, p2 of the '
+                     'planner:\n\n%s' % exc)
+            self.reset()
+            return
+        branch = self.a3Start.value()
+        found = self._search(sample, twoTheta, Ki, radius, branch, limit=True)
+        if found is None:
+            self.reset()
+            return
+        self.qMin, self.qMax, self.hklMax, self.reflections = found
+        self._ringCache = None
+        self.typed, self.nominal = True, True
+        self.nominalPlane = (shortest(p1), shortest(p2))
+        self.Ki, self.branch = Ki, branch
+        self.wavelengthUsed, self.wavelengthSource = wavelength, source
+        self.df = df if usable else None
+        self.used = {'cell': cell, 'p1': p1, 'p2': p2, 'shift': self.a3Shift.value(),
+                     'detector': detectorText(twoTheta, radius, usable), 'note': note}
+        self._snapshot, self._wasStale = self._boxState(), False
+        self._report([])
+        self._plot([])
+        self.statusMessage.emit(
+            '%d reachable reflections; typed orientation, plane of (%g %g %g) and (%g %g %g), wavelength %.4f AA (%s), '
+            'A3 shift %g deg' % ((len(self.reflections),) + tuple(self.nominalPlane[0]) + tuple(self.nominalPlane[1])
+                                 + (wavelength, source, self.used['shift'])))
 
     def compute(self):
+        if self.orientCombo.currentIndex() == 1:
+            self._computeTyped()
+            return
         ds = self.main.ds
         if ds is None:
             errorBox(self, APP_NAME, 'Load some files first.')
+            self.reset()
             return
         df = ds[0]
         # A powder file has no orientation and no A3 axis, so "the A3 that
@@ -3021,6 +4536,14 @@ class PlannerTab(QtWidgets.QWidget):
                         getattr(df, 'fileType', 'unknown')))
             self.reset()
             return
+        ok, typedWavelength = self._typedWavelength()
+        if not ok:
+            self.reset()
+            return
+        if typedWavelength is not None:
+            wavelength, Ki, source = typedWavelength, 2.0 * np.pi / typedWavelength, 'typed'
+        else:
+            wavelength, Ki, source = float(df.wavelength), df.Ki, 'from the file'
         # Which reflections a scan reaches is a question about the orientation.
         # Without a UB the planner still says what the scattering plane holds:
         # the cell of the Sample tab with the plane of its two directions
@@ -3028,46 +4551,117 @@ class PlannerTab(QtWidgets.QWidget):
         # A3 values are relative to the first direction and nothing is marked
         # as measured.
         sample = df.sample
-        self.nominal = not self.main.sampleTab.ubApplied
-        if self.nominal:
+        nominal = not self.main.sampleTab.ubApplied
+        plane = None
+        if nominal:
             tab = self.main.sampleTab
             try:
-                p1 = parseVector(tab.p1Edit.text() if tab.p1Edit.text().strip() else tab.hkl1Edit.text())
-                p2 = parseVector(tab.p2Edit.text() if tab.p2Edit.text().strip() else tab.hkl2Edit.text())
+                use = tab.projectionInUse()
+                p1 = parseVector(tab.p1Edit.text() if tab.p1Edit.text().strip()
+                                 else ' '.join('%r' % float(v) for v in use[0]) if use is not None else tab.hkl1Edit.text())
+                p2 = parseVector(tab.p2Edit.text() if tab.p2Edit.text().strip()
+                                 else ' '.join('%r' % float(v) for v in use[1]) if use is not None else tab.hkl2Edit.text())
                 sample = nominalSample(df.sample, tab.unitCell(), p1, p2)
             except Exception as exc:
                 errorBox(self, APP_NAME, 'No UB has been applied, and the scattering plane cannot be '
                          'taken from the Sample tab either:\n\n%s\n\nGive the cell and two directions '
-                         'in the plane there (HKL1 and HKL2, or the two plot axes).' % exc)
+                         'in the plane there (HKL1 and HKL2, or the projection vectors).' % exc)
                 self.reset()
                 return
-            self.nominalPlane = (shortest(p1), shortest(p2))
-        segments = [] if self.nominal else self.measuredSegments()
+            plane = (shortest(p1), shortest(p2))
+        segments = [] if nominal or source == 'typed' else self.measuredSegments()
         branch = min(s[0] for s in segments) if segments else self.a3Start.value()
-        try:
-            with Busy(self.main, 'computing reachable reflections'):
-                qMin, qMax = dmccore.qRange(df.twoTheta, df.Ki)
-                # the search range follows from the shell and the cell, so
-                # every reflection that can be reached is found and none of
-                # reciprocal space is swept pointlessly
-                self.hklMax = dmccore.hklBounds(sample, qMax)
-                self.reflections = dmccore.reachableReflections(
-                    sample, df.Ki, qMin, qMax, radius=df.radius,
-                    hklMax=self.hklMax, a3Branch=branch)
-        except Exception:
-            reportException(self, 'Planning')
+        found = self._search(sample, df.twoTheta, Ki, df.radius, branch)
+        if found is None:
+            self.reset()
             return
-        self.qMin, self.qMax, self.branch = qMin, qMax, branch
-        self.df = df
+        self.qMin, self.qMax, self.hklMax, self.reflections = found
+        self._ringCache = None
+        self.typed, self.nominal = False, nominal
+        self._snapshot, self._wasStale = None, False
+        if nominal:
+            self.nominalPlane = plane
+        self.branch, self.df, self.Ki = branch, df, Ki
+        self.wavelengthUsed, self.wavelengthSource = wavelength, source
+        self.used = {'detector': detectorText(df.twoTheta, df.radius, True), 'note': '',
+                     'fileWavelength': float(df.wavelength)}
         self._report(segments)
         self._plot(segments)
-        if self.nominal:
+        if source == 'typed':
+            self.statusMessage.emit('%d reachable reflections; WAVELENGTH TYPED: %g AA, the files have %g AA; '
+                                    'nothing is marked as measured' % (len(self.reflections), wavelength, float(df.wavelength)))
+        elif self.nominal:
             self.statusMessage.emit(
                 '%d reachable reflections; NO UB: plane of (%g %g %g) and (%g %g %g) from the Sample tab, '
                 'A3 relative to the first' % ((len(self.reflections),) + tuple(self.nominalPlane[0])
                                                + tuple(self.nominalPlane[1])))
         else:
             self.statusMessage.emit('%d reachable reflections' % len(self.reflections))
+
+    def ringLines(self):
+        """[(metal, hkl, |Q|, colour)] of the ticked metals inside the reachable |Q|, nearest first."""
+        return self._ringData()[0]
+
+    def _ringData(self):
+        """(lines, {HKL: 'Al 111, ...'}), worked out once per Compute and per tick, not per A3 step."""
+        key = (self.alRings.isChecked(), self.cuRings.isChecked())
+        if self._ringCache is not None and self._ringCache[0] == key:
+            return self._ringCache[1], self._ringCache[2]
+        out, marks = [], {}
+        if self.Ki is not None:
+            for tick, metal, short, colour in ((self.alRings, 'aluminium', 'Al', 'tab:purple'),
+                                               (self.cuRings, 'copper', 'Cu', 'tab:brown')):
+                if tick.isChecked():
+                    out += [(short, hkl, q, colour) for _n, hkl, q in UB.powderRings([metal], maxQ=self.qMax)
+                            if q >= self.qMin]
+            out.sort(key=lambda row: row[2])
+            if out and self.reflections:
+                qs = np.array([r['q'] for r in self.reflections])
+                names = {}
+                for line in out:
+                    for i in np.nonzero(np.abs(qs - line[2]) <= RING_TOLERANCE)[0]:
+                        names.setdefault(int(i), []).append(self.ringName(line))
+                marks = {(self.reflections[i]['H'], self.reflections[i]['K'], self.reflections[i]['L']): ', '.join(n)
+                         for i, n in names.items()}
+        self._ringCache = (key, out, marks)
+        return out, marks
+
+    @staticmethod
+    def ringName(line):
+        hkl = line[1]
+        return '%s %s' % (line[0], ''.join('%d' % v for v in hkl) if max(hkl) < 10 else ' '.join('%d' % v for v in hkl))
+
+    def _twoTheta(self, q):
+        return float(np.degrees(2.0 * np.arcsin(min(1.0, q / (2.0 * self.Ki)))))
+
+    def _drawRings(self, ax, onMap, taken=()):
+        """taken: (x, y, text) of the labels already on the map; a ring label goes where it touches none of them."""
+        boxes = []
+        if onMap:
+            span = abs(np.diff(ax.get_xlim())[0])
+            boxes = [(x, y, 0.011 * span * len(t) + 0.01 * span, 0.025 * span) for x, y, t in taken]
+        for i, line in enumerate(self.ringLines()):
+            q, colour, name = line[2], line[3], self.ringName(line)
+            if onMap:
+                theta = np.linspace(0, 2 * np.pi, 361)
+                ax.plot(q * np.cos(theta), q * np.sin(theta), '--', color=colour, lw=0.6, zorder=1)
+                w, h = 0.011 * span * len(name), 0.025 * span
+                best = None
+                for deg in range(2, 360, 2):
+                    x, y = q * np.cos(np.radians(deg)), q * np.sin(np.radians(deg))
+                    touches = sum(1 for bx, by, bw, bh in boxes
+                                  if x < bx + bw + 0.1 * w and bx < x + w + 0.1 * w and y < by + bh and by < y + h)
+                    score = (touches, 0 if 0 < deg < 90 else 1, deg)
+                    if best is None or score < best[0]:
+                        best = (score, x, y)
+                _s, x, y = best
+                boxes.append((x, y, w, h))
+                ax.annotate(name, (x, y), xytext=(1, 1), textcoords='offset points', fontsize=5.5, color=colour,
+                            ha='left', va='bottom', clip_on=True)
+            else:
+                ax.axhline(q, ls='--', color=colour, lw=0.6, zorder=1)
+                ax.annotate(name, (1.0, q), xycoords=('axes fraction', 'data'), fontsize=6, color=colour,
+                            ha='right', va='bottom')
 
     def _report(self, segments):
         """What the requested A3 range measures, listed in the order it is met."""
@@ -3085,21 +4679,46 @@ class PlannerTab(QtWidgets.QWidget):
                 loadedSet.add((r['H'], r['K'], r['L']))
 
         lines = []
-        if getattr(self, 'nominal', False):
+        used = self.used
+        if self.isStale():
+            lines += ['*** the boxes changed since Compute: this is the result for the old values; press Compute ***', '']
+        if not self.typed and self.wavelengthSource == 'typed':
+            lines += ['WAVELENGTH TYPED: %g AA, the files have %g AA; nothing is marked as measured'
+                      % (self.wavelengthUsed, used['fileWavelength'])]
+        if self.typed:
+            vector = lambda v: '(' + ' '.join('%g' % x for x in v) + ')'
+            lines += ['*** TYPED ORIENTATION, not the crystal as mounted: nothing is marked as measured ***',
+                      '*** and no region can be sent to the measurement                                   ***',
+                      'cell          : ' + '  '.join('%g' % c for c in used['cell']),
+                      'p1, p2        : %s and %s' % (vector(used['p1']), vector(used['p2'])),
+                      'A3 shift      : %.2f deg, added to every A3 of the list.  Without it p1 is perpendicular to the beam' % used['shift'],
+                      '                at A3 = 0 (it reflects at shift - theta), so the zero is arbitrary.  To match the',
+                      '                instrument, add to the shift the difference between the A3 where a reflection was found and',
+                      '                the A3 in the list.  p1 x p2 is taken to point up (use -p2 if it points down).', '']
+        elif getattr(self, 'nominal', False):
             lines += ['*** NO UB APPLIED ***',
                       'This is not a plan for the crystal as it is mounted. It shows what the scattering',
                       'plane of (%g %g %g) and (%g %g %g) holds for the cell of the Sample tab.'
                       % (tuple(self.nominalPlane[0]) + tuple(self.nominalPlane[1])),
                       'A3 is counted from the first direction and means nothing on the instrument;',
                       'no region can be sent to the measurement from here.', '']
-        lines += ['reachable |Q| : %.4f .. %.4f 1/AA' % (self.qMin, self.qMax),
+        lines += ['wavelength    : %.4f AA (%s)' % (self.wavelengthUsed, self.wavelengthSource),
+                  'detector      : ' + used['detector'],
+                  'reachable |Q| : %.4f .. %.4f 1/AA' % (self.qMin, self.qMax),
                  'A3 branch     : [%.1f, %.1f)' % (self.branch, self.branch + 360),
                  'HKL searched  : +-%d, +-%d, +-%d  (from the shell and cell)'
                  % self.hklMax,
                  'reflections   : %d reachable' % len(self.reflections)]
+        if used.get('note'):
+            lines.append('file          : ' + used['note'])
         if self.viewCombo.currentText().startswith('reciprocal'):
             lines.append('              : %d within %.3g 1/AA of the plane'
                          % (len(pool), tol))
+        rings, marks = self._ringData()
+        if rings:
+            lines.append('powder lines  : %d (|Q|, 2theta; a reflection within %g 1/AA of one is marked)' % (len(rings), RING_TOLERANCE))
+            for line in rings:
+                lines.append('                %-8s |Q| %.4f 1/AA  2theta %.2f deg' % (self.ringName(line), line[2], self._twoTheta(line[2])))
         lines.append('')
         lines.append('A3 %.1f .. %.1f measures %d of them'
                      % (self.a3Start.value(), self.a3Stop.value(), len(measured)))
@@ -3120,7 +4739,8 @@ class PlannerTab(QtWidgets.QWidget):
             lines.append('%-11s %8.4f %9.2f %9.2f %8.3f  %s'
                          % ('%d %d %d' % (r['H'], r['K'], r['L']),
                             r['q'], r['A3'], r['A4'], r['Qz'],
-                            '' if (r['H'], r['K'], r['L']) in loadedSet else 'yes'))
+                            ('' if (r['H'], r['K'], r['L']) in loadedSet else 'yes')
+                            + ('  powder: ' + marks[(r['H'], r['K'], r['L'])] if (r['H'], r['K'], r['L']) in marks else '')))
         if len(measured) > 400:
             lines.append('... %d more' % (len(measured) - 400))
         if not measured:
@@ -3135,7 +4755,7 @@ class PlannerTab(QtWidgets.QWidget):
         """
         if not self.reflections:
             return
-        segments = self.measuredSegments()
+        segments = [] if self.nominal or self.wavelengthSource == 'typed' else self.measuredSegments()
         self._report(segments)
         self._plot(segments)
 
@@ -3151,9 +4771,9 @@ class PlannerTab(QtWidgets.QWidget):
 
     def addRegion(self, a3Start=None, a3Stop=None):
         """Add the current A3 range to the measurement plan."""
-        if getattr(self, 'nominal', False):
-            errorBox(self, APP_NAME, 'There is no UB: the A3 values of this map are counted from an arbitrary '
-                     'direction and are not angles of the instrument.\n\nApply a UB, compute again, and '
+        if self.nominal:
+            errorBox(self, APP_NAME, 'There is no UB, or this map is made from typed vectors: its A3 values are counted from an '
+                     'arbitrary direction and are not angles of the instrument.\n\nApply a UB, compute again, and '
                      'then send the region.')
             return
         lo = self.a3Start.value() if a3Start is None else a3Start
@@ -3185,14 +4805,14 @@ class PlannerTab(QtWidgets.QWidget):
                 'A3 range')
 
     def _pressed(self, event):
-        if not self.dragButton.isChecked() or self.df is None:
+        if not self.dragButton.isChecked() or self.Ki is None:
             return
         if event.inaxes is None or event.xdata is None:
             return
         self._dragFrom = (event.xdata, event.ydata)
 
     def _released(self, event):
-        if not self.dragButton.isChecked() or self.df is None:
+        if not self.dragButton.isChecked() or self.Ki is None:
             return
         start = getattr(self, '_dragFrom', None)
         self._dragFrom = None
@@ -3202,8 +4822,8 @@ class PlannerTab(QtWidgets.QWidget):
         if not self.viewCombo.currentText().startswith('reciprocal'):
             self.statusMessage.emit('dragging works on the reciprocal space map')
             return
-        a3a, qa = dmccore.a3OfPoint(start[0], start[1], self.df.Ki)
-        a3b, qb = dmccore.a3OfPoint(event.xdata, event.ydata, self.df.Ki)
+        a3a, qa = dmccore.a3OfPoint(start[0], start[1], self.Ki)
+        a3b, qb = dmccore.a3OfPoint(event.xdata, event.ydata, self.Ki)
         a3a = float(dmccore.wrapInto(a3a, self.branch))
         a3b = float(dmccore.wrapInto(a3b, self.branch))
         lo, hi = min(a3a, a3b), max(a3a, a3b)
@@ -3279,7 +4899,7 @@ class PlannerTab(QtWidgets.QWidget):
         qx = np.array([r['Qx'] for r in refl])
         qy = np.array([r['Qy'] for r in refl])
         loaded = self._covered(refl, segments)
-        planned = self._covered(refl, self.plannedSegments())
+        planned = self._covered(refl, [] if self.nominal else self.plannedSegments())
         candidate = self._covered(refl, self.requestedSegments())
 
         # Two shadings, deliberately different colours: what has been measured
@@ -3290,7 +4910,7 @@ class PlannerTab(QtWidgets.QWidget):
             first = True
             for lo, hi in segs:
                 sx, sy = dmccore.sweptRegion(self.qMin, self.qMax,
-                                             self.df.Ki, lo, hi)
+                                             self.Ki, lo, hi)
                 if not sx.size:
                     continue
                 if style is None:
@@ -3305,7 +4925,7 @@ class PlannerTab(QtWidgets.QWidget):
             if self.showMeasured.isChecked() and segments:
                 shade(dmccore.mergeSegments(segments), 'tab:blue', 0.16,
                       'measured (loaded files)')
-            if self.main.regions:
+            if self.main.regions and not self.nominal:
                 shade(self.plannedSegments(), 'tab:orange', 0.20,
                       'planned (%d region%s)'
                       % (len(self.main.regions),
@@ -3348,6 +4968,15 @@ class PlannerTab(QtWidgets.QWidget):
                 self.statusMessage.emit(
                     '%d reflections in the plane -- too many to label; '
                     'narrow the plane tolerance or the HKL range' % len(refl))
+        if self.ringLines():
+            xlim, ylim = ax.get_xlim(), ax.get_ylim()
+            taken = []
+            if self.labelBox.isChecked() and len(refl) <= 150:
+                taken = [(x + 0.012 * abs(np.diff(xlim)[0]), y, '%d %d %d' % (r['H'], r['K'], r['L']))
+                         for r, x, y in zip(refl, qx, qy)]
+            self._drawRings(ax, True, taken)
+            ax.set_xlim(xlim)
+            ax.set_ylim(ylim)
         ax.set_xlabel(r'$Q_x$ (1/$\mathrm{\AA}$)')
         ax.set_ylabel(r'$Q_y$ (1/$\mathrm{\AA}$)')
         ax.set_aspect('equal')
@@ -3371,6 +5000,7 @@ class PlannerTab(QtWidgets.QWidget):
                     label='measured by A3 %.0f..%.0f (%d)'
                     % (self.a3Start.value(), self.a3Stop.value(),
                        int(measured.sum())))
+        self._drawRings(ax, False)
         ax.set_xlabel('A3 (deg)')
         ax.set_ylabel(r'$|Q|$ (1/$\mathrm{\AA}$)')
         ax.set_xlim(self.branch, self.branch + 360)
@@ -3409,12 +5039,13 @@ class DetectorTab(QtWidgets.QWidget):
         self.fileCombo.setToolTip('Which of the loaded files to look at.')
         self.fileCombo.currentIndexChanged.connect(self._fileChanged)
         grid.addWidget(self.fileCombo, 0, 0, 1, 2)
+        self._stepButtons = stepButtons(self, self.fileCombo, grid, 1)
         self.sumBox = QtWidgets.QCheckBox('sum over A3')
         self.sumBox.setToolTip(
             'Add every A3 step together.  Good for seeing where the powder\n'
             'rings and the dead pixels are; useless for locating a peak in A3.')
         self.sumBox.toggled.connect(self._replot)
-        grid.addWidget(self.sumBox, 1, 0, 1, 2)
+        grid.addWidget(self.sumBox, 2, 0, 1, 2)
         side.addWidget(box)
 
         box = QtWidgets.QGroupBox('A3 step')
@@ -3483,7 +5114,7 @@ class DetectorTab(QtWidgets.QWidget):
         self.canvas = Canvas(self, 8.0, 4.5)
         split.addWidget(self.canvas)
         split.setStretchFactor(1, 1)
-        split.setSizes([420, 1000])
+        split.setSizes([630, 1000])
         outer.addWidget(split)
 
     def setDataSet(self, ds):
@@ -3495,6 +5126,7 @@ class DetectorTab(QtWidgets.QWidget):
         if len(ds):
             self.fileCombo.setCurrentIndex(0)
             self._fileChanged()
+        self._stepButtons()
 
     def _fileChanged(self, *args):
         if self._building or self.main.ds is None:
@@ -3638,6 +5270,7 @@ class InteractiveTab(QtWidgets.QWidget):
         self.viewer = None
         self.toolbar = None
         self._wanted = None          # file index the viewer should be showing
+        self.order = []              # the file of each entry of the list (a series sorts them)
         self._building = False
         self._build()
 
@@ -3651,14 +5284,15 @@ class InteractiveTab(QtWidgets.QWidget):
         self.fileCombo = QtWidgets.QComboBox()
         self.fileCombo.setToolTip('Which of the loaded files to view.')
         self.fileCombo.currentIndexChanged.connect(self._fileChanged)
-        grid.addWidget(self.fileCombo, 0, 0)
+        grid.addWidget(self.fileCombo, 0, 0, 1, 2)
+        self._stepButtons = stepButtons(self, self.fileCombo, grid, 1)
         self.rebuildButton = QtWidgets.QPushButton('Rebuild')
         self.rebuildButton.setToolTip(
             'Throw the viewer away and build it again.  Needed after the data\n'
             'has been changed underneath it, for instance by subtracting a\n'
             'background.')
         self.rebuildButton.clicked.connect(self.rebuild)
-        grid.addWidget(self.rebuildButton, 1, 0)
+        grid.addWidget(self.rebuildButton, 2, 0, 1, 2)
         side.addWidget(box)
 
         box = QtWidgets.QGroupBox('colour scale')
@@ -3735,28 +5369,31 @@ class InteractiveTab(QtWidgets.QWidget):
         split.addWidget(scroll)
         split.addWidget(self.plotHost)
         split.setStretchFactor(1, 1)
-        split.setSizes([420, 1000])
+        split.setSizes([630, 1000])
         outer.addWidget(split)
 
     # -- lifecycle ---------------------------------------------------------- #
 
-    def setDataSet(self, ds):
+    def setDataSet(self, ds, order=None, labels=None):
+        """The files to view, in `order` (indices into ds, e.g. along a series) and with `labels` (default: file names)."""
+        self.order = list(range(len(ds))) if order is None else list(order)
         self._building = True
         self.fileCombo.clear()
-        for df in ds:
-            self.fileCombo.addItem(os.path.basename(df.fileName))
+        for k, i in enumerate(self.order):
+            self.fileCombo.addItem(os.path.basename(ds[i].fileName) if labels is None else labels[k])
         self._building = False
-        self._wanted = 0 if len(ds) else None
+        self._wanted = self.order[0] if self.order else None
         self.discard()
         if len(ds):
             self.fileCombo.setCurrentIndex(0)
+        self._stepButtons()
         if self.isVisible():
             self.rebuild()
 
     def _fileChanged(self, *args):
         if self._building:
             return
-        self._wanted = max(self.fileCombo.currentIndex(), 0)
+        self._wanted = self.order[max(self.fileCombo.currentIndex(), 0)]
         self.discard()
         if self.isVisible():
             self.rebuild()
@@ -3877,9 +5514,26 @@ class InteractiveTab(QtWidgets.QWidget):
         else:
             return None
         a, b = np.percentile(values, [lo, hi])
+        if axes is getattr(self.viewer, 'ax_singleStep', None):     # 99 % -> 99.9 %, 95 % -> 99.5 %, 90 % -> 99 %
+            b = self._scanTop(100.0 - (100.0 - hi) / 10.0) or b
         if not np.isfinite(a) or not np.isfinite(b) or b <= a:
             return float(values.min()), float(values.max())
         return float(a), float(b)
+
+    def _scanTop(self, percent):
+        """The top of the single step's scale from every frame of the scan, not the one shown: a high percentile (99.9 %
+        by default) of the non-zero values, so that a frame of zeros and single counts does not give 0 - 1, a scan whose
+        counts are almost all 1 or 2 does not give 2, and a few hot pixels do not set it. Where that is the smallest
+        value (single counts), the median of the values above it."""
+        values = np.asarray(self.viewer.data, dtype=float)
+        values = values[values > 0]                 # (a scan is some 340 MB: one copy of its non-zero values, no more)
+        if not np.isfinite(values).all():
+            values = values[np.isfinite(values)]
+        if values.size == 0:
+            return None
+        top = float(np.percentile(values, percent, overwrite_input=True))
+        above = values[values > top]
+        return float(np.median(above)) if top <= values.min() and above.size else top
 
     def _scaleChanged(self, *args):
         if self.viewer is None or self._building:
@@ -4000,6 +5654,7 @@ class ViewerTab(QtWidgets.QWidget):
 
     def __init__(self, main):
         super(ViewerTab, self).__init__()
+        self._missed = []
         self.main = main
         self.viewer = None
         self.toolbar = None
@@ -4067,11 +5722,11 @@ class ViewerTab(QtWidgets.QWidget):
             'Mark the two reflections the UB is built from, so you can see\n'
             'which peaks were used and whether they sit on real intensity.')
         self.predictedBox = QtWidgets.QCheckBox('predicted peaks')
-        self.predictedBox.setChecked(True)      # drawn as soon as there is a UB
+        self.predictedBox.setChecked(False)     # off until ticked (Øystein 2026-12-03)
         self.predictedBox.setToolTip(
             'Mark every reflection the current UB predicts within reach.\n\n'
-            'This is the check that the UB is right: the crosses should land\n'
-            'on the peaks. Needs a UB, so apply one on the Sample tab.')
+            'This is the check that the UB is right: the rings should sit round\n'
+            'the peaks. Needs a UB, so apply one on the Sample tab.')
         self.foundBox = QtWidgets.QCheckBox('found peaks')
         self.foundBox.setToolTip(
             'Mark the peaks the search on the UB tab found, so you can see\n'
@@ -4089,8 +5744,8 @@ class ViewerTab(QtWidgets.QWidget):
         self.satelliteBox.setToolTip(
             'Mark where the current UB and the propagation vector of the UB tab\n'
             'put the satellites G + k and G - k of every lattice point in reach.\n\n'
-            'Needs a UB and a propagation vector.  The crosses of the lattice\n'
-            'points are the upright ones, those of the satellites the slanted.')
+            'Needs a UB and a propagation vector.  Lattice points are rings,\n'
+            'satellites slanted crosses.')
         for w in (self.ubPeakBox, self.predictedBox, self.satelliteBox, self.foundBox,
                   self.labelPeaksBox):
             w.toggled.connect(self._drawOverlays)
@@ -4121,12 +5776,35 @@ class ViewerTab(QtWidgets.QWidget):
         self.pickButton.toggled.connect(self._armPick)
         form.addRow('', self.pickButton)
 
+        self.collectButton = QtWidgets.QPushButton('Collect peaks')
+        self.collectButton.setCheckable(True)
+        self.collectButton.setToolTip(
+            'While on, every click on the map is one peak: it is measured in the data (radius and\n'
+            'S/N from Settings..., the same values as on the UB tab), indexed with the UB in use if there is one, and\n'
+            'put into the UB tab and so into Integrate.  A peak not found gives a grey cross and the\n'
+            'reason in the status line.  A click near a row of the table measures that row again.\n'
+            'Press again or Escape to stop.  Works in Q and in HKL.')
+        self.collectButton.toggled.connect(self._armCollect)
+        self.undoButton = QtWidgets.QPushButton('Undo last')
+        self.undoButton.setToolTip('Take back the last collected peak (or restore the row it measured again).')
+        self.undoButton.clicked.connect(lambda: self.statusMessage.emit(
+            'last click taken back' if self.main.ubTab.undoClicked() else 'nothing to take back'))
+        self.collectSettings = QtWidgets.QPushButton('Settings...')
+        self.collectSettings.setToolTip('Radius and S/N for the peaks collected (the same values as on the UB tab).')
+        self.collectSettings.clicked.connect(self.main.ubTab.openSettings)
+        row = QtWidgets.QHBoxLayout()
+        for w in (self.collectButton, self.undoButton, self.collectSettings):
+            row.addWidget(w)
+        holder = QtWidgets.QWidget()
+        holder.setLayout(row)
+        form.addRow('', holder)
+
         self.qEdit = QtWidgets.QLineEdit('')
         self.qEdit.setPlaceholderText('Qx Qy Qz')
         self.qEdit.setToolTip(
             'The picked position, in 1/AA.  Editable if you would rather type\n'
             'it than click.')
-        self.qEdit.editingFinished.connect(self._markCurrent)
+        self.qEdit.editingFinished.connect(self._qEdited)
         form.addRow('Q', self.qEdit)
 
         self.alignHKLEdit = QtWidgets.QLineEdit('')
@@ -4205,7 +5883,7 @@ class ViewerTab(QtWidgets.QWidget):
         split.addWidget(scroll)
         split.addWidget(self.plotHost)
         split.setStretchFactor(1, 1)
-        split.setSizes([420, 1000])
+        split.setSizes([630, 1000])
         outer.addWidget(split)
 
     def rlu(self):
@@ -4242,6 +5920,7 @@ class ViewerTab(QtWidgets.QWidget):
             self.toolbar = None
         self.viewer = None
         self._marker = None
+        self._markActive = False
         self._overlay = []
 
     def rebuild(self):
@@ -4296,6 +5975,7 @@ class ViewerTab(QtWidgets.QWidget):
         canvas.setFocusPolicy(QtCore.Qt.StrongFocus)
         canvas.setFocus()
         canvas.mpl_connect('button_press_event', self._clicked)
+        canvas.mpl_connect('key_press_event', lambda event: event.key == 'escape' and self._escape())
         self._marker = None
         self._overlay = []
         self._equaliseAxes()
@@ -4304,8 +5984,8 @@ class ViewerTab(QtWidgets.QWidget):
         # its 0/1/2 keys replace that slider, so hook the new one after a key
         self._hookedSlider = None
         self._hookSlider()
-        canvas.mpl_connect('key_release_event', lambda event: self._hookSlider(redraw=True))
-        self._markCurrent()
+        canvas.mpl_connect('key_release_event', lambda event: (self._hookSlider(redraw=True), self._drawMarker()))
+        self._markActive = False
         self._drawOverlays()
         canvas.draw_idle()
         self.statusMessage.emit(
@@ -4390,7 +6070,7 @@ class ViewerTab(QtWidgets.QWidget):
         the raw indices would have put it at (1, 1, 0).
         """
         q = np.asarray(q, dtype=float).ravel()[:3]
-        if not self.rlu():
+        if not self._builtRlu():
             return q
         rot = getattr(crystal, 'ROT', None)
         if rot is None:
@@ -4428,7 +6108,7 @@ class ViewerTab(QtWidgets.QWidget):
                             'reference%d' % which))
         if self.predictedBox.isChecked() and self.main.sampleTab.ubApplied:
             planner = self.main.plannerTab
-            refl = None if getattr(planner, 'nominal', False) else planner.reflections
+            refl = None if planner.nominal or planner.wavelengthSource != 'from the file' else planner.reflections
             if not refl:
                 try:
                     df = ds[0]
@@ -4438,7 +6118,7 @@ class ViewerTab(QtWidgets.QWidget):
                         hklMax=dmccore.hklBounds(crystal, qMax))
                 except Exception:
                     refl = []
-            for r in refl:
+            for r in self._reached(ds, refl):
                 pos = self.viewerPosition(
                     np.array([r['Qx'], r['Qy'], r['Qz']], dtype=float), crystal)
                 out.append((pos, '%d %d %d' % (r['H'], r['K'], r['L']),
@@ -4461,6 +6141,13 @@ class ViewerTab(QtWidgets.QWidget):
         if self.foundBox.isChecked():
             ubTab = getattr(self.main, 'ubTab', None)
             for peak in getattr(ubTab, 'peaks', None) or []:
+                if peak.get('state'):
+                    # predicted or measured by the UB tab: found marks, and predicted marks for the rest
+                    hkl = peak.get('hkl')
+                    out.append((self.viewerPosition(peak['q'], crystal),
+                                '' if hkl is None else ' '.join('%.3g' % v for v in hkl),
+                                'unindexed' if hkl is None else 'found' if peak['state'] == 'found' else 'predicted'))
+                    continue
                 if peak.get('status') in ('rejected', 'not found'):
                     continue
                 pos = self.viewerPosition(peak['q'], crystal)
@@ -4471,7 +6158,24 @@ class ViewerTab(QtWidgets.QWidget):
                     out.append((pos, '%.2f %.2f %.2f' % tuple(hkl), 'found'))
                 else:
                     out.append((pos, '%d %d %d' % tuple(hkl), 'found'))
+        out += [(pos, '', 'missed') for pos in self._missed]
         return out
+
+    @staticmethod
+    def _reached(ds, refl):
+        """The reflections of `refl` that the scans reach: on the detector within the A3 range of a scan, by Integration's
+        own prediction, with one A3 step and three pixels to spare at every edge."""
+        ub, files = np.asarray(ds[0].sample.UB, dtype=float), []
+        for df in ds:
+            geo = dict(Integration._geometry(df))
+            for key, n in (('a3', 1), ('height', 3), ('angle', 3)):
+                x = np.asarray(geo[key], dtype=float)
+                if x.size > 1:
+                    geo[key] = np.concatenate([x[0] + (x[0] - x[1]) * np.arange(n, 0, -1), x,
+                                               x[-1] + (x[-1] - x[-2]) * np.arange(1, n + 1)])
+            files.append((df, geo))
+        return [r for r in refl if any(all(Integration._predict(df, ub, (r['H'], r['K'], r['L']), geo)[0][flag]
+                                           for flag in ('inScan', 'onDetector')) for df, geo in files)]
 
     def _drawOverlays(self, *args):
         """Redraw the peak markers on whichever slice is showing."""
@@ -4492,22 +6196,24 @@ class ViewerTab(QtWidgets.QWidget):
                                      mec='#c1272d', mfc='none'),
                   'reference2': dict(marker='s', ms=12, mew=2.2,
                                      mec='#e08214', mfc='none'),
-                  'predicted': dict(marker='+', ms=10, mew=1.6,
-                                    color='#ffffff'),
+                  'predicted': dict(marker='o', ms=16, mew=2.2,
+                                    mec='#ffffff', mfc='none'),
                   'satellite': dict(marker='x', ms=8, mew=1.6,
                                     color='#7dffd0'),
                   'found': dict(marker='D', ms=7, mew=1.4,
                                 mec='#e7298a', mfc='#e7298a'),
                   'unindexed': dict(marker='D', ms=7, mew=1.4,
-                                    mec='#e7298a', mfc='none')}
+                                    mec='#e7298a', mfc='none'),
+                  'missed': dict(marker='x', ms=10, mew=1.6, color='#9a9a9a')}
         # The background is the data: dark violet where there is nothing, yellow
         # on a peak. Light markers with a dark rim are readable on both; the
         # dark blue of before was not.
         from matplotlib import patheffects
         rim = [patheffects.withStroke(linewidth=2.6, foreground='black')]
+        textRim = [patheffects.withStroke(linewidth=2.0, foreground='black')]
         labelColour = {'reference1': '#ff8a80', 'reference2': '#ffcc80',
                        'predicted': '#ffffff', 'satellite': '#7dffd0', 'found': '#ffb3e0',
-                       'unindexed': '#ffb3e0'}
+                       'unindexed': '#ffb3e0', 'missed': '#9a9a9a'}
         shown = 0
         for pos, text, kind in self.overlayPeaks():
             if slicePos is not None and abs(pos[order[2]] - slicePos) > tol:
@@ -4520,11 +6226,11 @@ class ViewerTab(QtWidgets.QWidget):
             if self.labelPeaksBox.isChecked() and text and shown <= 60:
                 self._overlay.append(
                     ax.annotate(text, (x, y), textcoords='offset points',
-                                xytext=(7, 5), zorder=91,
-                                fontsize=8 if kind.startswith('reference') else 7,
+                                xytext=(11, 6), zorder=91,
+                                fontsize=10 if kind.startswith('reference') else 9,
                                 fontweight=('bold' if kind.startswith('reference')
                                             else 'normal'),
-                                color=labelColour[kind], path_effects=rim))
+                                color=labelColour[kind], path_effects=textRim))
         ax.get_figure().canvas.draw_idle()
         if shown:
             self.statusMessage.emit('%d peak%s on this slice'
@@ -4535,7 +6241,7 @@ class ViewerTab(QtWidgets.QWidget):
         if slider is None or slider is self._hookedSlider:
             return
         try:
-            slider.on_changed(lambda value: self._drawOverlays())
+            slider.on_changed(lambda value: (self._drawOverlays(), self._drawMarker()))
         except Exception:
             return
         self._hookedSlider = slider
@@ -4563,27 +6269,65 @@ class ViewerTab(QtWidgets.QWidget):
 
     def _armPick(self, on):
         if not on:
+            self._clearMarker()
             return
         if self.viewer is None:
             self.pickButton.setChecked(False)
             errorBox(self, APP_NAME, 'Build the viewer first.')
             return
-        if self.rlu():
+        if self._builtRlu():
             self.pickButton.setChecked(False)
             errorBox(self, APP_NAME,
                      'Picking works in Q space.\n\n'
                      'Switch space to Q, rebuild, and click again -- that is '
                      'the whole point of aligning here: it needs no UB.')
             return
+        self.collectButton.setChecked(False)
         self.statusMessage.emit('click on a peak in the map')
 
-    def _clicked(self, event):
-        if not self.pickButton.isChecked() or self.viewer is None:
+    def _armCollect(self, on):
+        self._missed = []
+        if on and self.viewer is None:
+            self.collectButton.setChecked(False)
+            errorBox(self, APP_NAME, 'Build the viewer first.')
             return
-        if event.inaxes is None or event.xdata is None:
+        if on:
+            self.pickButton.setChecked(False)
+            self.foundBox.setChecked(True)
+            self.statusMessage.emit('click on the peaks in the map; Escape or the button ends it')
+        self.peaksChanged()
+
+    def _clicked(self, event):
+        collecting = self.collectButton.isChecked()
+        if not (self.pickButton.isChecked() or collecting) or self.viewer is None:
+            return
+        if event.inaxes is None or event.inaxes is not getattr(self.viewer, 'ax', None) or event.xdata is None:
+            return                                   # not the slider, the colour bar or the colour sliders
+        mode = getattr(self.toolbar, 'mode', '') if self.toolbar is not None else ''
+        if getattr(mode, 'value', mode):
+            return                                   # the toolbar's zoom or pan owns the mouse
+        try:
+            outside = not (np.nanmin(self.viewer.X) <= event.xdata <= np.nanmax(self.viewer.X)
+                           and np.nanmin(self.viewer.Y) <= event.ydata <= np.nanmax(self.viewer.Y))
+        except Exception:
+            outside = False
+        if outside:
+            self.statusMessage.emit('outside the measured volume: nothing picked')
             return
         q = self._qOfClick(event)
         if q is None:
+            return
+        if not self._hasData(event):
+            self.statusMessage.emit('no data at that position in this slice: nothing picked')
+            return
+        if collecting:
+            rot = getattr(self.main.ds[0].sample, 'ROT', None)
+            found, text = self.main.ubTab.addClicked(q if not self._builtRlu() or rot is None
+                                                     else np.asarray(rot, dtype=float).T.dot(q))
+            if not found:
+                self._missed.append(q)
+                self.peaksChanged()
+            self.statusMessage.emit(text)
             return
         self.pickButton.setChecked(False)
         self.qEdit.setText('%.4f %.4f %.4f' % tuple(q))
@@ -4613,6 +6357,70 @@ class ViewerTab(QtWidgets.QWidget):
         q[order[2]] = slicePos
         return q
 
+    def _hasData(self, event):
+        """Is there a measured (not masked, finite) bin under the click, as Viewer3D.onclick finds it."""
+        try:
+            v = self.viewer
+            idz = int(v.value)
+            XX, YY = v.X[:, :, idz], v.Y[:, :, idz]
+            XX = 0.25 * (XX[:-1, :-1] + XX[1:, :-1] + XX[:-1, 1:] + XX[1:, 1:])
+            YY = 0.25 * (YY[:-1, :-1] + YY[1:, :-1] + YY[:-1, 1:] + YY[1:, 1:])
+            idx = np.unravel_index(np.argmin(np.abs(XX - event.xdata)), XX.shape)[0]
+            idy = np.unravel_index(np.argmin(np.abs(YY - event.ydata)), YY.shape)[1]
+            value = v.masked_array[idx, idy, idz]
+            return not np.ma.is_masked(value) and bool(np.isfinite(value))
+        except Exception:
+            return True
+
+    def keyPressEvent(self, event):
+        if event.key() == QtCore.Qt.Key_Escape and (self.pickButton.isChecked() or self.collectButton.isChecked()
+                                                    or getattr(self, "_marker", None) is not None):
+            self._escape()
+            return
+        super(ViewerTab, self).keyPressEvent(event)
+
+    def _escape(self):
+        self.pickButton.setChecked(False)
+        self.collectButton.setChecked(False)
+        self._clearMarker()
+
+    def _builtRlu(self):
+        """HKL or Q is what the viewer was BUILT in, not what the combo shows now."""
+        return bool(getattr(self, 'builtRlu', self.rlu()))
+
+    def _gotoSlice(self, q):
+        """Show the slice the refined peak lies on, so that its cross is drawn."""
+        if self.viewer is None or self._builtRlu():
+            return
+        try:
+            order = {2: (0, 1, 2), 1: (0, 2, 1), 0: (1, 2, 0)}.get(int(getattr(self.viewer, 'axis', 2)), (0, 1, 2))
+            edges = np.asarray(self.viewer.Z[0, 0], dtype=float)
+            self.viewer.setPlane(int(np.argmin(np.abs(0.5 * (edges[1:] + edges[:-1]) - float(q[order[2]])))))
+        except Exception:
+            pass
+
+    def _qEdited(self):
+        if self.qEdit.text() != getattr(self, '_qMarked', None):
+            self._markCurrent()
+
+    def _clearMarker(self):
+        """The pick is used or cancelled: no cross until the next pick or typed Q."""
+        self._markActive = False
+        self._removeMarker()
+
+    def _removeMarker(self):
+        marker = getattr(self, '_marker', None)
+        if marker is None:
+            return
+        try:
+            marker.remove()
+        except (ValueError, NotImplementedError):
+            pass
+        self._marker = None
+        ax = getattr(self.viewer, 'ax', None)
+        if ax is not None:
+            ax.get_figure().canvas.draw_idle()
+
     def currentQ(self):
         try:
             return np.asarray(parseVector(self.qEdit.text()), dtype=float)
@@ -4620,27 +6428,34 @@ class ViewerTab(QtWidgets.QWidget):
             return None
 
     def _markCurrent(self):
-        """Draw a cross at the current Q on whichever axes is showing."""
-        if self.viewer is None:
+        """The Q of the box is the mark now, on the slice and axis it is drawn on."""
+        self._qMarked = self.qEdit.text()
+        self._markActive = True
+        self._markAxis = int(getattr(self.viewer, 'axis', 2)) if self.viewer is not None else None
+        self._drawMarker()
+
+    def _drawMarker(self):
+        """A cross at the marked Q: only in Q space (as built), inside the plotted range, on its slice and axis."""
+        self._removeMarker()
+        ax = getattr(self.viewer, 'ax', None)
+        if ax is None or not getattr(self, '_markActive', False) or self._builtRlu():
             return
         q = self.currentQ()
-        ax = getattr(self.viewer, 'ax', None)
-        if ax is None:
-            return
-        marker = getattr(self, '_marker', None)
-        if marker is not None:
-            try:
-                marker.remove()
-            except (ValueError, NotImplementedError):
-                pass
-            self._marker = None
-        if q is None:
-            self.viewer.fig.canvas.draw_idle() if hasattr(self.viewer, 'fig') \
-                else ax.get_figure().canvas.draw_idle()
-            return
         axis = int(getattr(self.viewer, 'axis', 2))
+        if q is None or axis != getattr(self, '_markAxis', axis):
+            return
         order = {2: (0, 1, 2), 1: (0, 2, 1), 0: (1, 2, 0)}.get(axis, (0, 1, 2))
-        x, y = q[order[0]], q[order[1]]
+        x, y, z = q[order[0]], q[order[1]], q[order[2]]
+        (x0, x1), (y0, y1) = sorted(ax.get_xlim()), sorted(ax.get_ylim())
+        if not (x0 <= x <= x1 and y0 <= y <= y1):
+            return
+        try:
+            edges = np.asarray(self.viewer.Z[0, 0], dtype=float)
+            i = int(self.viewer.value)
+            if not (min(edges[i], edges[i + 1]) <= z <= max(edges[i], edges[i + 1])):
+                return
+        except Exception:
+            pass
         self._marker = ax.plot([x], [y], marker='+', ms=14, mew=2.0,
                                color='#c1272d', zorder=100, linestyle='none')[0]
         ax.get_figure().canvas.draw_idle()
@@ -4673,6 +6488,7 @@ class ViewerTab(QtWidgets.QWidget):
                                 cut['ratio']))
         if result['ok']:
             self.qEdit.setText('%.4f %.4f %.4f' % tuple(result['q']))
+            self._gotoSlice(result['q'])
             self._markCurrent()
             lines.append('')
             lines.append('moved by %.4f 1/AA'
@@ -4792,6 +6608,7 @@ class ViewerTab(QtWidgets.QWidget):
         else:
             sample.q2Edit.setText(qText)
             sample.hkl2Edit.setText(hklText)
+        self._clearMarker()
         self.statusMessage.emit(
             'sent to the Sample tab as peak %d: %s = %s' % (which, hklText, qText))
 
@@ -4806,6 +6623,7 @@ class ViewerTab(QtWidgets.QWidget):
             errorBox(self, APP_NAME, str(exc))
             return
         self.main.ubTab.addPeak(q, hkl)
+        self._clearMarker()
         self.statusMessage.emit('added to the UB peak table: %.4f %.4f %.4f' % tuple(q))
 
     def _equaliseAxes(self):
@@ -4856,31 +6674,33 @@ class Cut2DTab(QtWidgets.QWidget):
         grid.addWidget(pair('P1', self.p1Edit, tip), 0, 0)
         grid.addWidget(pair('P2', self.p2Edit, tip), 1, 0)
         grid.addWidget(pair('P3', self.p3Edit, tip), 2, 0)
-        self.width = spin(0.5, 0.0001, 100.0, 0.05, 4, 100)
-        self.width.setToolTip(
-            'Total thickness of the slab collapsed onto the plane, out of plane.')
-        grid.addWidget(pair('width', self.width), 3, 0)
         side.addWidget(box)
 
         box = QtWidgets.QGroupBox('binning')
         grid = QtWidgets.QGridLayout(box)
+        self.width = spin(0.5, 0.0001, 100.0, 0.05, 4, 100)
+        self.width.setToolTip(
+            'Total thickness of the slab collapsed onto the plane, out of plane,\n'
+            'in 1/Å, whatever the rlu box says.')
+        grid.addWidget(pair('width (1/Å)', self.width), 0, 0)
         self.dQx = spin(0.01, 0.0001, 5.0, 0.005, 4, 100)
         self.dQy = spin(0.01, 0.0001, 5.0, 0.005, 4, 100)
-        grid.addWidget(pair('dQx', self.dQx), 0, 0)
-        grid.addWidget(pair('dQy', self.dQy), 0, 1)
+        grid.addWidget(pair('dQx (1/Å)', self.dQx), 1, 0)
+        grid.addWidget(pair('dQy (1/Å)', self.dQy), 2, 0)
         self.rluBox = QtWidgets.QCheckBox('reciprocal lattice units')
         self.rluBox.setChecked(True)
         self.rluBox.setToolTip(
-            'How the three points and the bin sizes are read: ticked means\n'
-            'HKL, unticked means 1/AA.\n\n'
-            'It does not change the axes of the figure.  cutQPlane always\n'
-            'works in the plane\'s own metric frame, so the plot is in 1/AA\n'
-            'either way, and the aspect ratio is always equal.')
-        grid.addWidget(self.rluBox, 1, 0, 1, 2)
+            'How the three points are read: ticked means H K L, unticked\n'
+            'means Qx Qy Qz in 1/Å.  The width and the bin sizes are\n'
+            'always in 1/Å.\n\n'
+            'Ticked, the figure gets the ticks and the grid of the lattice.\n'
+            'cutQPlane always works in the plane\'s own metric frame, so the\n'
+            'data are in 1/Å either way, and the aspect ratio is always equal.')
+        grid.addWidget(self.rluBox, 3, 0)
         self.steps = spin(151, 1, 100000, 1, None, 100)
         self.steps.setToolTip(
             'How many A3 steps to process at once.  Lower it if memory is tight.')
-        grid.addWidget(pair('steps', self.steps), 2, 0)
+        grid.addWidget(pair('steps', self.steps), 4, 0)
         side.addWidget(box)
 
         box = QtWidgets.QGroupBox('colour')
@@ -4905,7 +6725,38 @@ class Cut2DTab(QtWidgets.QWidget):
             w.toggled.connect(self._recolour)
         for w in (self.cmin, self.cmax):
             w.valueChanged.connect(self._recolour)
+            w.setKeyboardTracking(False)    # applied on Enter or leaving the box, not at every key
 
+        box = QtWidgets.QGroupBox('range')
+        grid = QtWidgets.QGridLayout(box)
+        self.autoRange = QtWidgets.QCheckBox('auto')
+        self.autoRange.setChecked(True)
+        self.autoRange.setToolTip('Show all the data.  Untick to set the range of x and y by hand.')
+        self.xmin, self.xmax, self.ymin, self.ymax = [spin(v, -1e4, 1e4, 0.1, 4, 100) for v in (-1.0, 1.0, -1.0, 1.0)]
+        tip = ('In the units of the axes: with the rlu box ticked, lattice units along the plane\'s two axes, the\n'
+               'numbers on the bottom and left axes; unticked, 1/Å.  One range for the single cut and every panel\n'
+               'of a series.  Applied on Enter or when the box loses focus; a min not below its max is ignored.\n\n'
+               'When the two axes of the plane are not at right angles, the top axis reads other numbers than\n'
+               'the bottom one: x is read on the bottom axis.')
+        for k, (name, w) in enumerate(zip(('x min', 'x max', 'y min', 'y max'), (self.xmin, self.xmax, self.ymin, self.ymax))):
+            grid.addWidget(pair(name, w, tip), 1 + k // 2, k % 2)
+            w.setEnabled(False)
+            w.valueChanged.connect(self._recolour)
+            w.setKeyboardTracking(False)
+        grid.addWidget(self.autoRange, 0, 0)
+        side.addWidget(box)
+        self.autoRange.toggled.connect(
+            lambda on: [w.setEnabled(not on) for w in (self.xmin, self.xmax, self.ymin, self.ymax)])
+        self.autoRange.toggled.connect(self._recolour)
+
+        self.seriesBox = QtWidgets.QCheckBox('whole series')
+        self.seriesBox.setToolTip('Cut every value of the series (Files tab, "Series...") with these settings: one panel\n'
+                                  'each, one colour scale (1 - 99 % of all panels when auto).')
+        self.sameA3 = sameA3Box(self.seriesBox)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self.seriesBox)
+        row.addWidget(self.sameA3)
+        side.addLayout(row)
         self.cutButton = QtWidgets.QPushButton('Cut')
         self.cutButton.clicked.connect(self.cut)
         side.addWidget(self.cutButton)
@@ -4927,9 +6778,13 @@ class Cut2DTab(QtWidgets.QWidget):
         split = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
         split.addWidget(scroll)
         self.canvas = Canvas(self, 8.0, 6.0)
+        try:        # the equal-aspect frame centred, with the colour bar next to it at its height, not at the edge
+            self.canvas.figure.set_layout_engine('compressed')
+        except AttributeError:                                 # matplotlib < 3.6: constrained, as before
+            pass
         split.addWidget(self.canvas)
         split.setStretchFactor(1, 1)
-        split.setSizes([420, 1000])
+        split.setSizes([630, 1000])
         outer.addWidget(split)
 
     def cut(self):
@@ -4950,20 +6805,32 @@ class Cut2DTab(QtWidgets.QWidget):
         self.settings = self.main.provenance(
             made='DataSet.cutQPlane', points=points.tolist(), width=self.width.value(),
             dQx=self.dQx.value(), dQy=self.dQy.value(), rlu=self.resultRlu, steps=int(self.steps.value()))
+        sets = seriesSets(self, self.main) if self.seriesBox.isChecked() else None
+        if self.seriesBox.isChecked() and sets is None:
+            return
+        common = commonA3(self, sets) if sets is not None and self.sameA3.isChecked() else (sets, None)
+        if common is None:
+            return
+        sets, window = common
+        self.settings['commonA3'] = None if window is None else [float(v) for v in window]
+        cutArgs = dict(points=points, width=self.width.value(), dQx=self.dQx.value(), dQy=self.dQy.value(),
+                       rlu=self.rluBox.isChecked(), steps=self.steps.value())
         try:
             with Busy(self.main, 'cutting the plane'):
-                out = ds.cutQPlane(points=points, width=self.width.value(),
-                                   dQx=self.dQx.value(), dQy=self.dQy.value(),
-                                   rlu=self.rluBox.isChecked(),
-                                   steps=self.steps.value())
+                if sets is None:
+                    out, self.seriesResult = ds.cutQPlane(**cutArgs), None
+                else:   # the same cut of the files of every value
+                    out, self.seriesResult = None, [(name, value, sub.cutQPlane(**cutArgs)) for name, value, sub in sets]
+                    self.seriesFiles = [[os.path.basename(df.fileName) for df in sub] for _name, _value, sub in sets]
         except Exception:
             reportException(self, '2D cut')
             return
         self.result = out
         self._plot()
-        self.statusMessage.emit('2D cut done')
+        self.statusMessage.emit(('2D cut done' if sets is None else '2D cut of %d values done' % len(sets)) +
+                                ('; A3 %.2f..%.2f for all values (common range)' % window if window else ''))
 
-    def _intensity(self):
+    def _intensity(self, result=None):
         """Normalised intensity and the Qx, Qy meshes from a cutQPlane result.
 
         cutQPlane returns bins as two 2-D meshgrids, not as 1-D bin edges, and
@@ -4971,7 +6838,7 @@ class Cut2DTab(QtWidgets.QWidget):
         intensity * NormCount / (monitorCount * Normalization) -- not a plain
         divide by the monitor.
         """
-        data, bins = self.result[0], self.result[1]
+        data, bins = (self.result if result is None else result)[:2]
         intensity, monitorCount, normalization, normCount = data
         with np.errstate(divide='ignore', invalid='ignore'):
             I = np.divide(np.asarray(intensity) * np.asarray(normCount),
@@ -4980,7 +6847,58 @@ class Cut2DTab(QtWidgets.QWidget):
         I[np.asarray(normCount) == 0] = np.nan
         return I, bins
 
+    def _plotSeries(self):
+        """One panel per value of the series, the same cut of each; one colour scale (1 - 99 % of all panels when auto)."""
+        from matplotlib.colors import LogNorm, Normalize
+        self.canvas.clear()
+        fig = self.canvas.figure
+        maps = [self._intensity(out) for _name, _value, out in self.seriesResult]
+        log = self.logBox.isChecked()
+        pool = np.concatenate([I[np.isfinite(I) & ((I > 0) if log else True)] for I, _bins in maps])
+        lo, hi = self._limits(None)
+        if lo is None and pool.size:
+            lo, hi = [float(v) for v in np.percentile(pool, [1, 99])]
+        if log and lo is not None and lo <= 0:
+            lo = float(pool.min()) if pool.size else 1e-12
+        norm = (LogNorm if log else Normalize)(vmin=lo, vmax=hi)
+        n = len(maps)
+        cols = int(np.ceil(np.sqrt(n)))
+        rows = int(np.ceil(n / cols))
+        # on the axes of the reciprocal lattice when the single cut would be, every panel with its own
+        axes = [self._latticeAxes(fig, out, (rows, cols, k + 1)) for k, (_n, _v, out) in enumerate(self.seriesResult)] \
+            if getattr(self, 'resultRlu', False) else [None]
+        lattice = all(ax is not None for ax in axes)
+        if not lattice:
+            fig.clear()
+            axes = list(fig.subplots(rows, cols, sharex=True, sharey=True, squeeze=False).flat)
+        for k, ax in enumerate(axes):
+            if k >= n:
+                ax.set_visible(False)
+                continue
+            I, (Qx, Qy) = maps[k]
+            ax.grid(False)
+            self.mesh = ax.pcolormesh(Qx, Qy, I, norm=norm, cmap='viridis', zorder=10)
+            if lattice:
+                ax.grid(True, zorder=20, color='white', alpha=0.35, linewidth=0.6)
+            ax.set_aspect('equal')
+            ax.text(0.03, 0.95, self.seriesResult[k][0], transform=ax.transAxes, va='top', fontsize=8, zorder=30,
+                    bbox=dict(fc='white', ec='none', alpha=0.8, pad=1.5))
+            if k % cols == 0 and not lattice:
+                ax.set_ylabel(r'$Q_y$ in the plane (1/$\mathrm{\AA}$)')
+            if k >= n - cols and not lattice:
+                ax.set_xlabel(r'$Q_x$ in the plane (1/$\mathrm{\AA}$)')
+        if lattice:     # one extent for all, as the shared axes in Q have
+            x, y = [ax.get_xlim() for ax in axes], [ax.get_ylim() for ax in axes]
+            for ax in axes:
+                ax.set_xlim(min(v[0] for v in x), max(v[1] for v in x))
+                ax.set_ylim(min(v[0] for v in y), max(v[1] for v in y))
+        self._setRange(axes[:n])
+        self._colourBar(fig, axes, rows, cols).set_label('normalised intensity, one scale', fontsize=9)
+        self.canvas.draw()
+
     def _plot(self):
+        if getattr(self, 'seriesResult', None):
+            return self._plotSeries()
         if self.result is None:
             return
         self.canvas.clear()
@@ -5022,7 +6940,8 @@ class Cut2DTab(QtWidgets.QWidget):
         # angles and distances.  Anchor it centrally, or an equal-aspect axes
         # drifts to whichever edge the layout leaves room at.
         ax.set_aspect('equal')
-        bar = fig.colorbar(self.mesh, ax=ax, fraction=0.046, pad=0.03)
+        self._setRange([ax])
+        bar = self._colourBar(fig, [ax], 1, 1)
         bar.set_label('normalised intensity', fontsize=9)
         bar.ax.tick_params(labelsize=8, direction='in')
         # after the colourbar, not before: adding it re-lays the axes out and
@@ -5031,12 +6950,14 @@ class Cut2DTab(QtWidgets.QWidget):
         ax.set_anchor('C')
         self.canvas.draw()
 
-    def _latticeAxes(self, fig):
+    def _latticeAxes(self, fig, result=None, ids=(1, 1, 1)):
         """DMCpy's reciprocal-lattice axes for the plane of the cut: the data
         stay in 1/AA, so angles are true, and the ticks and the grid are those
         of the lattice, also when it is not orthogonal. Built as
         DataSet.plotQPlane builds them. None if that fails; the cut is then
-        drawn on plain Q axes."""
+        drawn on plain Q axes. `result` is the cut (default the single one) and
+        `ids` the place of the axes, (rows, columns, number), for a series."""
+        result = self.result if result is None else result
         import copy
         from DMCpy import _tools
         try:
@@ -5048,15 +6969,42 @@ class Cut2DTab(QtWidgets.QWidget):
             sample.P3 = _tools.LengthOrder(np.dot(np.linalg.inv(sample.B),
                                                   np.cross(np.dot(sample.B, p1), np.dot(sample.B, p2))))
             sample.projectionVectors = np.array([sample.P1, sample.P2, sample.P3]).T
-            sample.ROT = self.result[2]
-            ax = ds.createRLUAxes(sample=sample, figure=fig)
-            ax._step = self.result[3]
+            sample.ROT = result[2]
+            ax = ds.createRLUAxes(sample=sample, figure=fig, ids=list(ids))
+            ax._step = result[3]
             return ax
         except Exception:
             self.statusMessage.emit('the reciprocal-lattice axes could not be made; drawn in Q instead')
             for extra in list(fig.axes):
                 fig.delaxes(extra)
             return None
+
+    def _setRange(self, axes):
+        """The range typed in the boxes on every axes; nothing when auto. On lattice axes these are the numbers on the
+        bottom and left axes: lines of constant y are horizontal, so y is read on the left axis, and x on the bottom
+        one, at the lowest y shown. An axis whose min is not below its max stays automatic."""
+        if self.autoRange.isChecked():
+            return
+        x, y = (self.xmin.value(), self.xmax.value()), (self.ymin.value(), self.ymax.value())
+        bad = [name for name, (lo, hi) in (('x', x), ('y', y)) if not lo < hi]
+        if bad:
+            self.statusMessage.emit('range: ' + '; '.join('%s min is not below %s max, so %s is automatic' % (n, n, n) for n in bad))
+        for ax in axes:
+            sample = getattr(ax, 'sample', None)
+            tr, inv = (sample.tr, sample.inv_tr) if sample is not None else ((lambda a, b: (a, b)),) * 2
+            if 'y' not in bad:
+                ax.set_ylim(*tr(np.zeros(2), np.array(y))[1])
+            if 'x' not in bad:
+                ax.set_xlim(*tr(np.array(x), np.full(2, inv(0.0, ax.get_ylim()[0])[1]))[0])
+
+    def _colourBar(self, fig, axes, rows, cols):
+        """The colour bar beside the frames and as tall as they are. r is their height over their width (the same in Q, the
+        aspect being equal). The bar is 0.046 of their longer side wide, at most a third of their height; matplotlib
+        takes that width as a fraction of the frames' width, and the height as that width times `aspect`."""
+        (x0, x1), (y0, y1) = axes[0].get_xlim(), axes[0].get_ylim()
+        r = rows * abs(y1 - y0) / (cols * abs(x1 - x0))
+        width = min(0.046 * max(1.0, r), r / 3)
+        return fig.colorbar(self.mesh, ax=axes, fraction=width, aspect=r / width, pad=0.03 * min(1.0, r))
 
     def _limits(self, I):
         """(vmin, vmax), or (None, None) when the scale is automatic."""
@@ -5065,28 +7013,36 @@ class Cut2DTab(QtWidgets.QWidget):
         return self.cmin.value(), self.cmax.value()
 
     def _recolour(self):
-        if self.result is not None:
+        if self.result is not None or getattr(self, 'seriesResult', None):
             self._plot()
 
     def export(self):
-        if self.result is None:
+        series = getattr(self, 'seriesResult', None)
+        if self.result is None and not series:
             errorBox(self, APP_NAME, 'Nothing to export -- make a cut first.')
             return
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
             self, 'Export 2D cut', 'cut2d.npz', 'NumPy archive (*.npz)')
         if not path:
             return
-        data = self.result[0]
-        I, bins = self._intensity()
+        if series:      # one archive per value of the series, _00, _01, ..., each with its value and files
+            for k, ((name, value, out), files) in enumerate(zip(series, self.seriesFiles)):
+                self._save('%s_%02d.npz' % (os.path.splitext(path)[0], k), out, value=value, name=name, files=files)
+        else:
+            self._save(path, self.result)
+        self.statusMessage.emit('exported %s' % os.path.basename(path) + (' as %d files' % len(series) if series else ''))
+
+    def _save(self, path, result, **extra):
+        data = result[0]
+        I, bins = self._intensity(result)
         # Qx, Qy are in the frame of the plane: rotation and translation take a
         # position in the sample frame (1/AA) into it, so the map can be placed
         np.savez(path, intensity=data[0], monitorCount=data[1],
                  normalization=data[2], normCount=data[3],
                  Qx=bins[0], Qy=bins[1], normalised=I,
-                 rotation=np.asarray(self.result[2], dtype=float),
-                 translation=np.asarray(self.result[3], dtype=float),
-                 provenance=json.dumps(self.settings))
-        self.statusMessage.emit('exported %s' % os.path.basename(path))
+                 rotation=np.asarray(result[2], dtype=float),
+                 translation=np.asarray(result[3], dtype=float),
+                 provenance=json.dumps(dict(self.settings, **extra)))
 
 
 # --------------------------------------------------------------------------- #
@@ -5113,29 +7069,55 @@ class Cut1DTab(QtWidgets.QWidget):
 
         box = QtWidgets.QGroupBox('line')
         grid = QtWidgets.QGridLayout(box)
+        self.fromTo = QtWidgets.QRadioButton('from – to')
+        self.fromTo.setChecked(True)
+        self.byCentre = QtWidgets.QRadioButton('centre, step, points')
+        self.byCentre.setToolTip('N points a step apart, centred on the centre: (1 0 0), (0 0.01 0), 50 gives 50 bins of\n'
+                                 'one step from 1 -0.25 0 to 1 0.25 0, centred on 1 -0.245 0 ... 1 0.245 0.')
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self.fromTo)
+        row.addWidget(self.byCentre)
+        row.addStretch(1)
+        grid.addLayout(row, 0, 0)
         self.p1Edit = QtWidgets.QLineEdit('0 0 0')
         self.p2Edit = QtWidgets.QLineEdit('0 0 1')
         tip = ('Start and end of the cut, as H K L (or Qx Qy Qz if rlu is off).')
-        grid.addWidget(pair('from', self.p1Edit, tip), 0, 0)
-        grid.addWidget(pair('to', self.p2Edit, tip), 1, 0)
+        grid.addWidget(pair('from', self.p1Edit, tip), 1, 0)
+        grid.addWidget(pair('to', self.p2Edit, tip), 2, 0)
+        self.centreEdit = QtWidgets.QLineEdit('1 0 0')
+        self.stepEdit = QtWidgets.QLineEdit('0 0.01 0')
+        self.points = spin(50, 2, 100000, 1, None, 100)
+        tip = ('The centre, the step from one point to the next (as H K L, or Qx Qy Qz if rlu is off), and how\n'
+               'many points.  The bin size in 1/AA follows from the step and is shown below.')
+        grid.addWidget(pair('centre', self.centreEdit, tip), 3, 0)
+        grid.addWidget(pair('step', self.stepEdit, tip), 4, 0)
+        grid.addWidget(pair('points', self.points, tip), 5, 0)
         self.width = spin(0.05, 0.0001, 100.0, 0.01, 4, 100)
         self.width.setToolTip('Diameter of the integration cylinder, in 1/AA.')
         self.widthZ = spin(0.05, 0.0001, 100.0, 0.01, 4, 100)
         self.widthZ.setToolTip('Integration width along Qz, in 1/AA.')
         self.stepSize = spin(0.01, 0.00001, 10.0, 0.005, 5, 100)
         self.stepSize.setToolTip('Bin size along the cut.')
-        grid.addWidget(pair('width', self.width), 2, 0)
-        grid.addWidget(pair('widthZ', self.widthZ), 3, 0)
-        grid.addWidget(pair('step', self.stepSize), 4, 0)
+        grid.addWidget(pair('width (1/Å)', self.width), 6, 0)
+        grid.addWidget(pair('widthZ (1/Å)', self.widthZ), 7, 0)
+        grid.addWidget(pair('step (1/Å)', self.stepSize), 8, 0)
+
+        def mode(*args):
+            for w in (self.p1Edit, self.p2Edit, self.stepSize):
+                w.setEnabled(not self.byCentre.isChecked())
+            for w in (self.centreEdit, self.stepEdit, self.points):
+                w.setEnabled(self.byCentre.isChecked())
+        self.byCentre.toggled.connect(mode)
+        mode()
         self.rluBox = QtWidgets.QCheckBox('reciprocal lattice units')
         self.rluBox.setChecked(True)
-        grid.addWidget(self.rluBox, 5, 0)
+        grid.addWidget(self.rluBox, 9, 0)
         self.optimizeBox = QtWidgets.QCheckBox('optimize')
         self.optimizeBox.setToolTip(
             'DMCpy\'s bounding-box prefilter.  Left off by default: on the\n'
             'tutorial data it is currently slower than leaving it off, because\n'
             'the A3 part of the box does not match the scan.')
-        grid.addWidget(self.optimizeBox, 6, 0)
+        grid.addWidget(self.optimizeBox, 10, 0)
         side.addWidget(box)
 
         box = QtWidgets.QGroupBox('plot')
@@ -5174,6 +7156,20 @@ class Cut1DTab(QtWidgets.QWidget):
         grid.addWidget(self.yLimEdit, 6, 0)
         side.addWidget(box)
 
+        row = QtWidgets.QHBoxLayout()
+        self.seriesBox = QtWidgets.QCheckBox('whole series')
+        self.seriesBox.setToolTip('Cut every value of the series (Files tab, "Series...") with these settings.')
+        self.onePanel = QtWidgets.QRadioButton('in one panel')
+        self.onePanel.setToolTip('All values in one panel, coloured along the series, with a colour bar.')
+        self.onePanel.setChecked(True)
+        self.eachPanel = QtWidgets.QRadioButton('one panel each')
+        self.eachPanel.setToolTip('A panel for every value, with the same axes.')
+        self.onePanel.toggled.connect(self._replot)
+        for w in (self.seriesBox, self.onePanel, self.eachPanel):
+            row.addWidget(w)
+        side.addLayout(row)
+        self.sameA3 = sameA3Box(self.seriesBox)
+        side.addWidget(self.sameA3)
         self.cutButton = QtWidgets.QPushButton('Cut')
         self.cutButton.clicked.connect(self.cut)
         side.addWidget(self.cutButton)
@@ -5196,7 +7192,7 @@ class Cut1DTab(QtWidgets.QWidget):
         self.canvas = Canvas(self, 8.0, 5.0)
         split.addWidget(self.canvas)
         split.setStretchFactor(1, 1)
-        split.setSizes([420, 1000])
+        split.setSizes([630, 1000])
         outer.addWidget(split)
 
     def cut(self):
@@ -5204,37 +7200,61 @@ class Cut1DTab(QtWidgets.QWidget):
         if ds is None:
             errorBox(self, APP_NAME, 'Load some files first.')
             return
+        byCentre = self.byCentre.isChecked()
         try:
             # arrays, not lists: with rlu=False cut1D subtracts the two points
             # directly, and a plain list raises TypeError
-            P1 = np.asarray(parseVector(self.p1Edit.text()), dtype=float)
-            P2 = np.asarray(parseVector(self.p2Edit.text()), dtype=float)
+            if byCentre:    # N points a step apart round the centre; cut1D centres its bins on P1, P1 + step, ..., P2
+                centre = np.asarray(parseVector(self.centreEdit.text()), dtype=float)
+                step = np.asarray(parseVector(self.stepEdit.text()), dtype=float)
+                P1, P2 = centre - 0.5 * (self.points.value() - 1) * step, centre + 0.5 * (self.points.value() - 1) * step
+            else:
+                P1 = np.asarray(parseVector(self.p1Edit.text()), dtype=float)
+                P2 = np.asarray(parseVector(self.p2Edit.text()), dtype=float)
         except ValueError as exc:
             errorBox(self, APP_NAME, str(exc))
             return
         if np.allclose(P1, P2):
-            errorBox(self, APP_NAME, 'The two ends of the cut are the same point.')
+            errorBox(self, APP_NAME, 'The step is zero.' if byCentre else 'The two ends of the cut are the same point.')
             return
         rlu = self.rluBox.isChecked()
         if rlu and missingUB(self, 'A cut'):
             return
+        stepSize = self.stepSize.value()
+        if byCentre:    # the bin size in 1/AA, unrounded; the box shows it
+            stepSize = float(np.linalg.norm(ds[0].sample.calculateHKLToQxQyQz(*step) if rlu else step))
+            self.stepSize.setValue(stepSize)
         self.resultRlu = rlu
         self.settings = self.main.provenance(
-            made='DataSet.cut1D', P1=P1.tolist(), P2=P2.tolist(), rlu=rlu, stepSize=self.stepSize.value(),
-            width=self.width.value(), widthZ=self.widthZ.value())
+            made='DataSet.cut1D', P1=P1.tolist(), P2=P2.tolist(), rlu=rlu, stepSize=stepSize,
+            width=self.width.value(), widthZ=self.widthZ.value(),
+            **(dict(centre=centre.tolist(), step=step.tolist(), points=int(self.points.value())) if byCentre else {}))
+        sets = seriesSets(self, self.main) if self.seriesBox.isChecked() else None
+        if self.seriesBox.isChecked() and sets is None:
+            return
+        common = commonA3(self, sets) if sets is not None and self.sameA3.isChecked() else (sets, None)
+        if common is None:
+            return
+        sets, window = common
+        self.settings['commonA3'] = None if window is None else [float(v) for v in window]
+        cutArgs = dict(rlu=rlu, stepSize=stepSize, width=self.width.value(), widthZ=self.widthZ.value(),
+                       optimize=self.optimizeBox.isChecked())
         try:
             with Busy(self.main, 'cutting the line'):
-                pos, I, err = ds.cut1D(P1, P2, rlu=rlu,
-                                       stepSize=self.stepSize.value(),
-                                       width=self.width.value(),
-                                       widthZ=self.widthZ.value(),
-                                       optimize=self.optimizeBox.isChecked())
+                if sets is None:
+                    results = [(None, None, ds.cut1D(P1, P2, **cutArgs))]
+                else:   # the same cut of the files of every value
+                    results = [(name, value, sub.cut1D(P1, P2, **cutArgs)) for name, value, sub in sets]
+                    self.seriesFiles = [[os.path.basename(df.fileName) for df in sub] for _name, _value, sub in sets]
         except Exception:
             reportException(self, '1D cut')
             return
         scale = float(self.settings.get('intensityPerMonitor', 1.0))
-        I, err = np.asarray(I, dtype=float) * scale, np.asarray(err, dtype=float) * scale
-        self.result = (np.asarray(pos), np.asarray(I), np.asarray(err))
+        results = [(name, value, (np.asarray(pos), np.asarray(I, dtype=float) * scale, np.asarray(err, dtype=float) * scale))
+                   for name, value, (pos, I, err) in results]
+        self.seriesResult = results if sets is not None else None
+        pos, I, err = results[0][2]
+        self.result = (pos, I, err) if sets is None else None
         # the positions are in what the cut was made in, whatever the box says later
         names = self.AXES_HKL if rlu else self.AXES_Q
         if [self.xAxis.itemText(i) for i in range(3)] != names:
@@ -5247,11 +7267,11 @@ class Cut1DTab(QtWidgets.QWidget):
         self.resultNames = names
         self._replot()
         good = np.isfinite(I)
-        self.statusMessage.emit('1D cut done, %d of %d bins with data'
-                                % (int(good.sum()), I.size))
+        self.statusMessage.emit('1D cut done, %d of %d bins with data' % (int(good.sum()), I.size) +
+                                ('; A3 %.2f..%.2f for all values (common range)' % window if window else ''))
 
-    def _xData(self):
-        pos = self.result[0]
+    def _xData(self, result=None):
+        pos = (self.result if result is None else result)[0]
         index = self.xAxis.currentIndex()
         if index >= 3:
             d = pos - pos[:, :1]
@@ -5259,7 +7279,45 @@ class Cut1DTab(QtWidgets.QWidget):
         name = self.resultNames[index]
         return pos[index], name if self.resultNames is self.AXES_HKL else name + ' (1/AA)'
 
+    def _replotSeries(self):
+        """Every value of the series: in one panel, coloured along the series with a colour bar, or one panel each."""
+        from matplotlib import cm, colors
+        self.canvas.clear()
+        fig = self.canvas.figure
+        values = [value for _name, value, _result in self.seriesResult]
+        norm = colors.Normalize(min(values), max(values) if max(values) > min(values) else min(values) + 1.0)
+        if min(values) > 0 and max(values) > 10 * min(values):   # 64 mK to 7.6 K: colour along log T, or all but one look alike
+            norm = colors.LogNorm(min(values), max(values))
+        n = len(values)
+        if self.onePanel.isChecked():
+            axes = [fig.add_subplot(111)] * n
+        else:
+            cols = int(np.ceil(np.sqrt(n)))
+            grid = fig.subplots(int(np.ceil(n / cols)), cols, sharex=True, sharey=True, squeeze=False)
+            for ax in grid.flat[n:]:
+                ax.set_visible(False)
+            axes = list(grid.flat[:n])
+        for ax, (name, value, result) in zip(axes, self.seriesResult):
+            x, xlabel = self._xData(result)
+            pos, I, err = result
+            colour = cm.viridis(norm(value))
+            if self.errorBars.isChecked():
+                ax.errorbar(x, I, yerr=err, fmt='o-', ms=2.5, color=colour, elinewidth=0.6, capsize=1, label=name)
+            else:
+                ax.plot(x, I, 'o-', ms=2.5, mfc='none', color=colour, label=name)
+            if not self.onePanel.isChecked():
+                ax.text(0.97, 0.92, name, transform=ax.transAxes, ha='right', va='top', fontsize=8)
+        pooled = np.concatenate([result[1] for _name, _value, result in self.seriesResult])
+        for ax in dict.fromkeys(axes):
+            self._dress(ax, x, pos, xlabel, pooled)
+        if self.onePanel.isChecked():
+            p = self.main.series['parameter']
+            fig.colorbar(cm.ScalarMappable(norm=norm, cmap='viridis'), ax=axes[0]).set_label({'temperature': 'temperature (K)', 'field': 'field (T)'}.get(p, p))
+        self.canvas.draw()
+
     def _replot(self):
+        if getattr(self, 'seriesResult', None):
+            return self._replotSeries()
         if self.result is None:
             return
         self.canvas.clear()
@@ -5271,6 +7329,15 @@ class Cut1DTab(QtWidgets.QWidget):
                         color='tab:blue', elinewidth=0.7, capsize=1.5)
         else:
             ax.plot(x, I, 'o-', ms=3.5, mfc='none', color='tab:blue')
+        scale = self._dress(ax, x, pos, xlabel, I)
+        self.canvas.draw()
+        if scale == 'symlog':
+            self.statusMessage.emit(
+                'the intensity runs through zero, so y is on a symlog axis '
+                'with a linear region around zero rather than a plain log')
+
+    def _dress(self, ax, x, pos, xlabel, I):
+        """The y scale, the x axis (all three of H, K, L under a tick if chosen), the labels and the limits of a cut's panel."""
         scale = applyScale(ax, 'y', self.yScale.currentText(), I)
         if self.xAxis.currentIndex() == 4:
             # All three under every tick, as DataSet.plotCut1D does: where
@@ -5296,14 +7363,11 @@ class Cut1DTab(QtWidgets.QWidget):
         limits = parseLimits(self.yLimEdit.text())
         if limits:
             ax.set_ylim(*limits)
-        self.canvas.draw()
-        if scale == 'symlog':
-            self.statusMessage.emit(
-                'the intensity runs through zero, so y is on a symlog axis '
-                'with a linear region around zero rather than a plain log')
+        return scale
 
     def export(self):
-        if self.result is None:
+        series = getattr(self, 'seriesResult', None)
+        if self.result is None and not series:
             errorBox(self, APP_NAME, 'Nothing to export -- make a cut first.')
             return
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
@@ -5311,16 +7375,36 @@ class Cut1DTab(QtWidgets.QWidget):
             'Text (*.dat *.txt);;NumPy archive (*.npz)')
         if not path:
             return
-        pos, I, err = self.result
-        if path.lower().endswith('.npz'):
-            np.savez(path, position=pos, intensity=I, error=err, provenance=json.dumps(self.settings))
+        if not series:
+            self._save(path, self.result)
+            self.statusMessage.emit('exported %s' % os.path.basename(path))
+            return
+        # a file per value, _00, _01, ..., each with its value and files; and the chosen file: one table, a column per value
+        root, ending = os.path.splitext(path)
+        for k, ((name, value, result), files) in enumerate(zip(series, self.seriesFiles)):
+            self._save('%s_%02d%s' % (root, k, ending), result, value=value, name=name, files=files)
+        x, xlabel = self._xData(series[0][2])
+        names = [name for name, _value, _result in series]
+        I, err = np.array([r[1] for _n, _v, r in series]), np.array([r[2] for _n, _v, r in series])
+        if ending.lower() == '.npz':
+            np.savez(path, x=x, intensity=I, error=err, names=names, values=[v for _n, v, _r in series], provenance=json.dumps(self.settings))
         else:
-            x, xlabel = self._xData()
             head = '\n'.join('%s: %s' % (key, json.dumps(value)) for key, value in sorted(self.settings.items()))
+            np.savetxt(path, np.column_stack([x, *I, *err]), header=head + '\n%s  %s  %s' % (
+                xlabel, '  '.join('I(%s)' % n for n in names), '  '.join('error(%s)' % n for n in names)))
+        self.statusMessage.emit('exported %s and %d files, one per value' % (os.path.basename(path), len(series)))
+
+    def _save(self, path, result, **extra):
+        pos, I, err = result
+        settings = dict(self.settings, **extra)
+        if path.lower().endswith('.npz'):
+            np.savez(path, position=pos, intensity=I, error=err, provenance=json.dumps(settings))
+        else:
+            x, xlabel = self._xData(result)
+            head = '\n'.join('%s: %s' % (key, json.dumps(value)) for key, value in sorted(settings.items()))
             head += ('\n%s  %s  intensity  error' % (xlabel, '  '.join(self.resultNames)))
             np.savetxt(path, np.column_stack([x, pos[0], pos[1], pos[2], I, err]),
                        header=head)
-        self.statusMessage.emit('exported %s' % os.path.basename(path))
 
 
 # --------------------------------------------------------------------------- #
@@ -5555,7 +7639,7 @@ class MeasurementTab(QtWidgets.QWidget):
         split.addWidget(self.canvas)
         split.setStretchFactor(1, 3)
         split.setStretchFactor(2, 2)
-        split.setSizes([340, 600, 520])
+        split.setSizes([510, 600, 520])
         outer.addWidget(split)
 
     # -- regions ------------------------------------------------------------ #
@@ -5861,6 +7945,7 @@ class MainWindow(QtWidgets.QMainWindow):
         useQtBackend()
         super(MainWindow, self).__init__()
         self.ds = None
+        self.series = None      # the values of a series (Files tab, "Series..."): parameter, tolerance, groups, left
         # The regions to measure are shared: the planner adds to them, the
         # measurement tab edits them, and both draw from the same list.
         self.regions = []
@@ -5903,6 +7988,11 @@ class MainWindow(QtWidgets.QMainWindow):
             w.statusMessage.connect(self._status)
         self.filesTab.dataLoaded.connect(self._dataLoaded)
         self.sampleTab.ubChanged.connect(self._ubChanged)
+        self.sampleTab.ubChanged.connect(self.plannerTab.sampleChanged)
+        for w in self.sampleTab.cellEdits:
+            w.valueChanged.connect(self.plannerTab.sampleChanged)
+        for w in (self.sampleTab.p1Edit, self.sampleTab.p2Edit, self.sampleTab.hkl1Edit, self.sampleTab.hkl2Edit):
+            w.textChanged.connect(self.plannerTab.sampleChanged)
 
         self._makeMenu()
         self._autoload()
@@ -5932,6 +8022,30 @@ class MainWindow(QtWidgets.QMainWindow):
                 act.setShortcut(key)
         menu = self.menuBar().addMenu('&Help')
         menu.addAction('&About', self.about)
+        self._natural = QtWidgets.QApplication.font()
+        self.fontsDialog = QtWidgets.QDialog(self)
+        self.fontsDialog.setWindowTitle('Fonts')
+        form = QtWidgets.QFormLayout(self.fontsDialog)
+        self.windowFont = spin(0, 0, 40, 1, None, 70)
+        self.windowFont.setToolTip('Size of the text in the windows, at once.  0 = the size the program started with.')
+        self.figureFont = spin(0, 0, 40, 1, None, 70)
+        self.figureFont.setToolTip('Size of the text in the figures, from the next figure on.  0 = the default (10 points).')
+        for w in (self.windowFont, self.figureFont):
+            w.valueChanged.connect(self.setFonts)
+        form.addRow('Windows (points)', self.windowFont)
+        form.addRow('Figures (points)', self.figureFont)
+        button = QtWidgets.QPushButton('Fonts')
+        button.setToolTip('The font size of the windows and of the figures.')
+        button.clicked.connect(self.fontsDialog.show)
+        self.menuBar().setCornerWidget(button)
+
+    def setFonts(self, *_):
+        FONTS['window'], FONTS['figure'] = float(self.windowFont.value()), float(self.figureFont.value())
+        font = QtGui.QFont(self._natural)
+        if FONTS['window']:
+            font.setPointSizeF(FONTS['window'])
+        QtWidgets.QApplication.setFont(font)
+        applyStyle()
 
     def about(self):
         import DMCpy
@@ -5961,6 +8075,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _dataLoaded(self, ds):
         self.ds = ds
+        self.series = None
         df = ds[0]
         cell = getattr(df.sample, 'unitCell', None)
         if cell is not None and np.size(cell) >= 6:
@@ -5980,7 +8095,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # a different sample means a different wavelength and A3 branch
         self.plannerTab.reset()
         for tab in (self.cut1DTab, self.cut2DTab):
-            tab.result = None
+            tab.result = tab.seriesResult = None
             tab.canvas.clear()
             tab.canvas.draw()
         segments = self.plannerTab.measuredSegments()
@@ -6050,7 +8165,17 @@ class MainWindow(QtWidgets.QMainWindow):
                 'refs': {'q1': s.q1Edit.text(), 'q2': s.q2Edit.text(),
                          'hkl1': s.hkl1Edit.text(), 'hkl2': s.hkl2Edit.text(),
                          'p1': s.p1Edit.text(), 'p2': s.p2Edit.text()},
+                'planner': {'mode': self.plannerTab.orientCombo.currentIndex(),
+                            'cell': [w.value() for w in self.plannerTab.cellEdits],
+                            'p1': self.plannerTab.p1Edit.text(), 'p2': self.plannerTab.p2Edit.text(),
+                            'a3shift': self.plannerTab.a3Shift.value(),
+                            'wavelength': self.plannerTab.wavelengthEdit.text(),
+                            'follow': self.plannerTab.follow,
+                            'alRings': self.plannerTab.alRings.isChecked(),
+                            'cuRings': self.plannerTab.cuRings.isChecked()},
                 'regions': [dict(r) for r in self.regions],
+                'ubPredict': self.ubTab.predictSettings(),
+                'fonts': dict(FONTS),
                 'measurement': {
                     'temperatures': self.measurementTab.tempEdit.text(),
                     'fields': self.measurementTab.fieldEdit.text(),
@@ -6090,7 +8215,30 @@ class MainWindow(QtWidgets.QMainWindow):
         s.hkl2Edit.setText(d.get('hkl2', '0 0 1'))
         s.p1Edit.setText(d.get('p1', ''))
         s.p2Edit.setText(d.get('p2', ''))
+        s.updateProjectionLabel()
+        p, d = self.plannerTab, blob.get('planner', {})
+        cell = d.get('cell')
+        p._filling = True
+        try:
+            if cell and len(cell) == 6:
+                for w, v in zip(p.cellEdits, cell):
+                    w.setValue(float(v))
+            p.p1Edit.setText(d.get('p1', ''))
+            p.p2Edit.setText(d.get('p2', ''))
+        finally:
+            p._filling = False
+        p._setFollow(d['follow'] if 'follow' in d else not (d.get('p1') or d.get('p2')))
+        if p.follow:
+            p._fill()
+        p.alRings.setChecked(bool(d.get('alRings', False)))
+        p.cuRings.setChecked(bool(d.get('cuRings', False)))
+        p.a3Shift.setValue(float(d.get('a3shift', 0.0)))
+        p.wavelengthEdit.setText(d.get('wavelength', ''))
+        p.orientCombo.setCurrentIndex(min(max(int(d.get('mode', 0)), 0), p.orientCombo.count() - 1))
         self.regions[:] = [dict(r) for r in blob.get('regions', [])]
+        self.ubTab.setPredictSettings(blob.get('ubPredict', {}))
+        self.windowFont.setValue(int(blob.get('fonts', {}).get('window', 0)))
+        self.figureFont.setValue(int(blob.get('fonts', {}).get('figure', 0)))
         m = self.measurementTab
         d = blob.get('measurement', {})
         m.tempEdit.setText(d.get('temperatures', ''))
@@ -6196,10 +8344,12 @@ class MainWindow(QtWidgets.QMainWindow):
             reportException(self, 'Loading the UB')
             return
         s = self.sampleTab
-        s.setUnitCell(cell)
-        s.height.setValue(1e3 * float(self.ds[0].sampleOffsetZ))
+        # before the cell is set: its signal refreshes the label and rewrites vectors when there is no UB
+        s.projection = ([float(v) for v in projection[0]], [float(v) for v in projection[1]])
         s.ubApplied = True
         s.ubSource = 'loaded from %s (%s)' % (os.path.basename(path), blob.get('source') or 'no source given')
+        s.setUnitCell(cell)
+        s.height.setValue(1e3 * float(self.ds[0].sampleOffsetZ))
         s.checkLines = []
         self.ubTab.geometryChanged()
         s.describe()

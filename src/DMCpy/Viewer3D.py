@@ -4,7 +4,7 @@ import sys
 import matplotlib.gridspec
 import numpy as np
 import matplotlib.pyplot as plt
-from matplotlib.widgets import Slider
+from matplotlib.widgets import Slider, RangeSlider, Button
 import matplotlib
 pltversion = float('.'.join(matplotlib.__version__.split('.')[:2]))
 from DMCpy import  _tools
@@ -204,11 +204,9 @@ class Viewer3D(object):
 
         if adjustable and pythonVersion>2 and pythonSubVersion>5:
 
-            ax_cmin = plt.axes([0.87, 0.1, 0.05, 0.7])
-            ax_cmax  = plt.axes([0.93, 0.1, 0.05, 0.7])
-
-            addColorbarSliders(self,c_min=self.caxis[0],c_max=self.caxis[1],c_minval=self.caxis[0],\
-                c_maxval=self.caxis[1],ax_cmin=ax_cmin,ax_cmax=ax_cmax,log=False)
+            # one bar for both colour limits, and "/ 10" and "x 10" below the slider of the slices (as in PANTHER's viewer)
+            addColourRange(self,self.figure.add_axes([0.88, 0.1, 0.05, 0.7]),self.figure.add_axes([0.15, 0.03, 0.07, 0.04]),
+                           self.figure.add_axes([0.23, 0.03, 0.07, 0.04]),logData=log)
        
     @property 
     def caxis(self):
@@ -230,17 +228,9 @@ class Viewer3D(object):
         cmin,cmax = caxis
         fig = self.ax.get_figure()
         #if not _internal:
-        if hasattr(fig,'s_cmin'): # The method addColorbarSliders has been called
-            for s in [fig.s_cmin,fig.s_cmax]:
-                if s._log:
-                    s.valmin = np.log10(cmin)
-                    s.valmax = np.log10(cmax)
-                else:
-                    s.valmin = cmin
-                    s.valmax = cmax
-                    s.ax.set_ylim(s.valmin,s.valmax)
-            fig.s_cmin.set_val(cmin)
-            fig.s_cmax.set_val(cmax)
+        if hasattr(fig,'s_clim'): # addColourRange has been called: the bar now runs from cmin to cmax
+            fig._cscale = [float(cmin),float(cmax)]
+            fig.s_clim.set_val((0.0,1.0))
 
         self.colorbar.update_normal(self.im)
 
@@ -511,102 +501,86 @@ def sliders_on_changed(self,val): # pragma: no cover
         self.ax._step=val
 
 
-def addColorbarSliders(self,c_min,c_max,c_minval,c_maxval,ax_cmin,ax_cmax,log=True):
-    """Add two colorbars controling the colour axis
+def addColourRange(self,ax_bar,ax_down,ax_up,logData=False):
+    """One vertical bar for both colour limits, and "/ 10" and "x 10", as in PANTHER's viewer.
 
     args:
 
         self (Viewer3D object): Current object
 
-        c_min (float): Minimal color value
+        ax_bar (mpl axes): Axis of the bar
 
-        c_max (float): Maximal color value
+        ax_down, ax_up (mpl axes): Axes of the "/ 10" and "x 10" buttons
 
-        c_minval (float): Starting value of lower bound
-
-        c_maxval (float): Starting value of upper  bound
-
-        ax_cmin (mpl axes): Axis in which lower bound slider is to be shown
-        
-        ax_cmax (mpl axes): Axis in which upper bound slider is to be shown
-        
     Kwargs:
-    
 
-        log (bool): If true, sliders are logarithmic
+        logData (bool): The data are the log10 of the intensity (Viewer3D's log); "x 10" then moves the scale by one
 
+    The handles are fractions of a scale that runs from the lower to the upper colour limit given last (caxis). A click on
+    the bar sets the upper limit there; only a press on the lower handle moves the lower one (a click below it takes the
+    upper limit there and the lower one to the bottom). "x 10" and "/ 10" move the top of the scale by a decade and leave
+    the handles where they are, as PANTHER's do.
     """
-
     fig = self.ax.get_figure()
-    if log==True:
-        fig.s_cmin = Slider(ax_cmin, 'min', np.log10(c_min+1e-20), np.log10(c_max), valinit=np.log10(c_min+1e-20),orientation='vertical',valfmt='%2.1f')
-        fig.s_cmax = Slider(ax_cmax, 'max', np.log10(c_min+1e-20), np.log10(c_max), valinit=np.log10(c_max),orientation='vertical',valfmt='%2.1f')
-    else:
-        fig.s_cmin = Slider(ax_cmin, 'min', c_min, c_max, valinit=c_min,orientation='vertical',valfmt='%2.1e')
-        fig.s_cmax = Slider(ax_cmax, 'max', c_min, c_max, valinit=c_max,orientation='vertical',valfmt='%2.1e')
+    fig._cscale = [float(self._caxis[0]),float(self._caxis[1])]
+    fig.s_clim = RangeSlider(ax_bar,'',0.0,1.0,valinit=(0.0,1.0),orientation='vertical',color='tab:blue')
+    fig.s_clim.valtext.set_visible(False) # the colour bar beside it says it
+    fig.s_clim.set_active(False) # its own presses move the nearest handle; here a click sets the upper limit
 
-    fig.s_cmin._log = log
-    fig.s_cmax._log = log
-    for s in [fig.s_cmin,fig.s_cmax]:
-        s.label.set_fontsize(12)
-        s.valtext.set_fontsize(12)
-    
-    def update(fig,val, bar=None, s=None,log=log):
-        _cmin =fig.s_cmin.val# np.log10(fig.s_cmin.val)
-        _cmax =fig.s_cmax.val# np.log10(fig.s_cmax.val)
-        if _cmin>_cmax:
-            if bar == 'min': # If lower bar is change push max upwards
-                _cmax = _cmin
-                if log:
-                    fig.s_cmax.set_val(np.power(10,_cmax))
-                else:
-                    fig.s_cmax.set_val(_cmax)
-            else:
-                _cmin = _cmax
-                if log:
-                    fig.s_cmin.set_val(np.power(10,_cmin))
-                else:
-                    fig.s_cmin.set_val(_cmin)
-        
-        if log:
-            
-            #self.caxis = (np.power(10,_cmin), np.power(10,_cmax))
-            self.im.set_clim([np.power(10,_cmin), np.power(10,_cmax)])
-            fig.s_cmax.valtext.set_text(_cmin)
-            fig.s_cmax.valtext.set_text(_cmax)
-            self._caxis = (np.power(10,_cmin), np.power(10,_cmax))
-        else:
-            
-            #self.caxis = (_cmin,_cmax)
-            self.im.set_clim([_cmin,_cmax])
-            self._caxis = (_cmin,_cmax)
-        plt.draw()
+    def apply(fractions):
+        low,top = fig._cscale
+        self._caxis = tuple(low+f*(top-low) for f in fractions)
+        self.im.set_clim(self._caxis)
         self.colorbar.update_normal(self.im)
-    
-    
-    fig.s_cmin.on_changed(lambda val,*arg,**kwargs: update(fig,val,*arg,bar='min',**kwargs))
-    fig.s_cmax.on_changed(lambda val,*arg,**kwargs: update(fig,val,*arg,bar='max',**kwargs))
-    
-     
-    
-   
+        fig.canvas.draw_idle()
+
+    drag = {}
+
+    def move(event):
+        if not drag or event.inaxes is not ax_bar or event.ydata is None:
+            return
+        y = min(max(float(event.ydata),0.0),1.0)
+        lo,hi = fig.s_clim.val
+        fig.s_clim.set_val((min(y,hi),hi) if drag['handle'] == 'min' else (lo if lo <= y else 0.0,y))
+
+    def press(event):
+        if event.inaxes is not ax_bar or event.button != 1 or event.ydata is None:
+            return
+        lo,hi = fig.s_clim.val
+        drag['handle'] = 'min' if abs(event.ydata-lo) < min(0.03,abs(event.ydata-hi)) else 'max'
+        move(event)
+
+    def scale(factor):
+        low,top = fig._cscale
+        top = top+np.log10(factor) if logData else low+factor*(top-low)
+        if np.isfinite(top) and top > low:
+            fig._cscale = [low,top]
+            apply(fig.s_clim.val)
+
+    fig.s_clim.on_changed(apply)
+    fig.canvas.mpl_connect('button_press_event',press)
+    fig.canvas.mpl_connect('motion_notify_event',move)
+    fig.canvas.mpl_connect('button_release_event',lambda event: drag.clear())
+    fig.b_down = Button(ax_down,'/ 10',color='#eef1f4',hovercolor='#dbe3ec')
+    fig.b_up = Button(ax_up,'x 10',color='#eef1f4',hovercolor='#dbe3ec')
+    fig.b_down.on_clicked(lambda event: scale(0.1))
+    fig.b_up.on_clicked(lambda event: scale(10.0))
+
     fig._savefig = fig.savefig
-    
 
     @functools.wraps(fig.savefig)
-    def savefig(fname,hide = [ax_cmin,ax_cmax],fig=fig,**kwargs):
-    
+    def savefig(fname,hide = [ax_bar,ax_down,ax_up],fig=fig,**kwargs):
+
         unhide = []
         for obj in hide:
             if obj.get_visible():
                 obj.set_visible(False)
                 unhide.append(obj)
-            
+
         fig._savefig(fname,**kwargs)
         for obj in unhide:
             obj.set_visible(True)
-            
+
         fig.canvas.draw()
-    
+
     fig.savefig = savefig
-    

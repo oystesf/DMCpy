@@ -226,7 +226,7 @@ class Sample(object):
         self.ROT = np.dot(ROT2,ROT1)
 
         
-        self.projectionB = np.diag(np.linalg.norm(np.dot(self.projectionVectors.T,self.B),axis=1))
+        self.projectionB = np.diag(np.linalg.norm(np.dot(self.B,self.projectionVectors),axis=0))
 
         # Rotates into the scattering plane
         self.UB = np.dot(self.ROT.T,np.dot(self.projectionB,np.linalg.inv(self.projectionVectors)))#np.linalg.inv(np.dot(Binverse,self.ROT))

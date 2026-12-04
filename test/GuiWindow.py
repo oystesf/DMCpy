@@ -956,8 +956,9 @@ def test_dragging_on_the_map_marks_a_region():
             if abs(r['Qz']) > 0.05:
                 continue
             a3, q = dmc_gui.dmccore.a3OfPoint(r['Qx'], r['Qy'], Ki)
-            a3 = float(dmc_gui.dmccore.wrapInto(a3, planner.branch))
-            diff = abs((a3 - r['A3'] + 180.0) % 360.0 - 180.0)
+            # a point of the map is in the plane
+            inPlane = float(dmc_gui.dmccore.TasUBlibDEG.converterToA3A4Z(r['Qx'], r['Qy'], 0.0, Ki, Ki, A4Sign=-1)[0])
+            diff = abs((a3 - inPlane + 180.0) % 360.0 - 180.0)
             worst = max(worst, diff)
         assert worst < 1e-6, 'max %.2e deg' % worst
 
@@ -1369,11 +1370,13 @@ def test_alignment_pick_refine_and_send_from_the_3d_viewer():
             def __init__(self, x, y, axes):
                 self.xdata, self.ydata, self.inaxes = x, y, axes
 
-        # picking must be refused in HKL: the point is that it needs no UB
+        # what counts is the space the viewer was BUILT in (Q here), not the combo: moving the combo does not
+        # refuse a pick (the refusal for a viewer built in HKL is tested in GuiPlanner.py)
         tab.spaceCombo.setCurrentText('HKL')
         del COMPLAINTS[:]
         tab.pickButton.setChecked(True)
-        assert len(COMPLAINTS) == 1 and not tab.pickButton.isChecked(), str(COMPLAINTS)
+        assert COMPLAINTS == [] and tab.pickButton.isChecked(), str(COMPLAINTS)
+        tab.pickButton.setChecked(False)
         tab.spaceCombo.setCurrentText('Q (1/AA)')
         quiet(tab.rebuild)
         pump(40)
@@ -1593,6 +1596,7 @@ def test_viewer_3d_colour_scale_and_peak_overlays():
         assert np.allclose(tab.viewerPosition(q, crystal), np.asarray(crystal.ROT, dtype=float).dot(q)), \
             'rlu positions go through ROT'
         tab.spaceCombo.setCurrentText('Q (1/AA)')
+        quiet(tab.rebuild)                       # what counts is the space the viewer was built in
         assert np.allclose(tab.viewerPosition(q, crystal), q), 'Q positions are left alone'
         tab.ubPeakBox.setChecked(False)
         tab.predictedBox.setChecked(False)
