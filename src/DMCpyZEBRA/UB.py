@@ -297,10 +297,16 @@ def searchVolume(volume, centres, threshold=None, rings=None, ringTolerance=0.05
 
     if threshold is None:
         values = field[measured]
+        of = ''
+        counted = values[values != 0]
+        if 0.05 * values.size <= counted.size < 0.5 * values.size and np.median(np.abs(counted - np.median(counted))) > 0:
+            # few counts: most voxels are 0, and so is their median absolute deviation; the others are the background
+            # (when they are only a few, they are the peaks themselves, and the threshold stays at 0)
+            values, of = counted, ' of the voxels that are not 0'
         median = float(np.median(values))
         sigma = 1.4826 * float(np.median(np.abs(values - median)))
         threshold = median + float(sigmas) * sigma
-        report['thresholdRule'] = 'median %.3g + %g x %.3g' % (median, sigmas, sigma)
+        report['thresholdRule'] = 'median %.3g + %g x %.3g%s' % (median, sigmas, sigma, of)
     report['threshold'] = float(threshold)
     above = measured & (field > threshold)
     report['above'] = int(above.sum())
@@ -1355,7 +1361,7 @@ def refinePropagation(ub, peaks, propagation, free=None):
 
 
 def autoIndex(cell, peaks, centring='P', propagation=None, tolerance=0.05, strongest=8, angle=1.5,
-              minIntensity=0.5, minCount=4):
+              minIntensity=0.5, minCount=4, relative=0.0):
     """A UB for a known cell without a seed.
 
     Every pair of the `strongest` peaks is given every pair of indices
@@ -1363,6 +1369,10 @@ def autoIndex(cell, peaks, centring='P', propagation=None, tolerance=0.05, stron
     lengths fit within `tolerance` (1/AA) and whose angle fits within `angle`
     (degrees); each gives a UB, and the one that puts most peaks within
     `tolerance` of a lattice point or satellite wins.
+
+    The pairs are taken from the peaks the search did not flag first (on a
+    powder ring or at the edge of the data, see `findPeaks`), then from the
+    flagged ones; every peak counts for the score.
 
     The winner is one of the symmetry-equivalent settings of the lattice, and
     which one is arbitrary. It is accepted only if it explains the data: at
@@ -1384,23 +1394,27 @@ def autoIndex(cell, peaks, centring='P', propagation=None, tolerance=0.05, stron
         - angle (float): degrees (default 1.5)
         - minIntensity (float): fraction of the summed intensity of all peaks the UB has to explain (default 0.5)
         - minCount (int): number of peaks the UB has to explain (default 4)
+        - relative (float): the tolerance of a peak is at least this part of its |Q|,
+          for positions whose lengths are off by a few per cent (default 0.0)
 
     Returns:
 
         - dict: 'ub' (None if nothing fitted), 'ok', 'count', 'peaks',
           'intensityFraction', 'pair' (the two indices the UB was built on),
-          'message'.
+          'message', 'candidates' (every UB tried, as (count, intensity, ub,
+          pair), best first, at most 200).
     """
     usable = [p for p in peaks if p.get('status') != 'rejected']
     answer = {'ub': None, 'ok': False, 'count': 0, 'peaks': len(usable), 'intensityFraction': 0.0,
-              'pair': None, 'message': ''}
+              'pair': None, 'message': '', 'candidates': []}
     if len(usable) < 2:
         answer['message'] = 'indexing needs at least two peaks'
         return answer
     B = bMatrix(cell)
     measured = np.array([p['q'] for p in usable], dtype=float)
     weight = np.array([max(float(p.get('intensity') or 0.0), 0.0) for p in usable])
-    reach = float(np.linalg.norm(measured, axis=1).max()) + 2.0 * tolerance
+    within = np.maximum(float(tolerance), float(relative) * np.linalg.norm(measured, axis=1))
+    reach = float(np.linalg.norm(measured, axis=1).max()) + 2.0 * float(within.max())
     vectors = propagationVectors(propagation)
     reach += max([float(np.linalg.norm(B @ v)) for v in vectors] + [0.0])
     hkls = [np.asarray(h, dtype=float) for h, _q in allowedReflections(B, reach, centring, most=10 ** 5)]
@@ -1409,8 +1423,11 @@ def autoIndex(cell, peaks, centring='P', propagation=None, tolerance=0.05, stron
     ideal = hkls @ B.T
     length = np.linalg.norm(ideal, axis=1)
     inverse = np.linalg.inv(B)
-    order = np.argsort(-weight)[:strongest]
+    flagged = np.array([bool(p.get('edge') or p.get('ring')) for p in usable])
+    order = np.argsort(-weight, kind='stable')
+    order = np.concatenate([order[~flagged[order]], order[flagged[order]]])[:strongest]
     best = (0, 0.0, None, None)
+    tried = []
     for i in range(len(order)):
         for j in range(i + 1, len(order)):
             q1, q2 = measured[order[i]], measured[order[j]]
@@ -1418,9 +1435,9 @@ def autoIndex(cell, peaks, centring='P', propagation=None, tolerance=0.05, stron
             between = np.degrees(np.arccos(np.clip(q1 @ q2 / (n1 * n2), -1.0, 1.0)))
             if between < 10.0 or between > 170.0:
                 continue
-            for c1 in np.flatnonzero(np.abs(length - n1) < tolerance):
+            for c1 in np.flatnonzero(np.abs(length - n1) < within[order[i]]):
                 cosine = np.clip(ideal @ ideal[c1] / (length * length[c1]), -1.0, 1.0)
-                fits = (np.abs(length - n2) < tolerance) & (np.abs(np.degrees(np.arccos(cosine)) - between) < angle)
+                fits = (np.abs(length - n2) < within[order[j]]) & (np.abs(np.degrees(np.arccos(cosine)) - between) < angle)
                 for c2 in np.flatnonzero(fits):
                     try:
                         trial = ubFromManyReflections(B, [(hkls[c1], q1), (hkls[c2], q2)])
@@ -1428,10 +1445,13 @@ def autoIndex(cell, peaks, centring='P', propagation=None, tolerance=0.05, stron
                         continue
                     trial = trial[0] if isinstance(trial, tuple) else trial
                     placed = ideal @ inverse.T @ trial.T
-                    near = np.linalg.norm(measured[:, None, :] - placed[None, :, :], axis=2).min(axis=1) < tolerance
+                    near = np.linalg.norm(measured[:, None, :] - placed[None, :, :], axis=2).min(axis=1) < within
                     score = (int(near.sum()), float(weight[near].sum()))
+                    tried.append(score + (trial, (hkls[c1], hkls[c2])))
                     if score > best[:2]:
                         best = score + (trial, (hkls[c1], hkls[c2]))
+    tried.sort(key=lambda row: (-row[0], -row[1]))
+    answer['candidates'] = tried[:200]
     count, explained, ub, pair = best
     if ub is None:
         answer['message'] = ('no pair of the strongest peaks fits two reflections of this cell in length and '

@@ -28,10 +28,23 @@ def put(folder, name, **arguments):
 
 
 def one(folder, name='zebra2026n000021.hdf', **arguments):
+    """The row of a file with its frames checked, as on loading; head() is the row of its header, as a scan lists it."""
+    put(folder, name, **arguments)
+    entries = dmccore.scanFolder(str(folder), reuse=False, check=True)
+    assert len(entries) == 1
+    return entries[0]
+
+
+def head(folder, name='zebra2026n000021.hdf', **arguments):
     put(folder, name, **arguments)
     entries = dmccore.scanFolder(str(folder), reuse=False)
     assert len(entries) == 1
     return entries[0]
+
+
+def same(a, b):
+    return all(a.get(k) == b.get(k) or (isinstance(a.get(k), float) and isinstance(b.get(k), float) and np.isnan(a[k]) and np.isnan(b[k]))
+               for k in set(a) | set(b))
 
 
 # --- which files
@@ -172,7 +185,101 @@ def test_reading_a_header_warns_of_nothing(tmp_path):
     assert 'error' not in entry and 'frame 5' in entry['remark']
 
 
+# --- a scan reads the headers only; the frames are checked on loading
+
+GOOD_CASES = [dict(n=8), dict(n=8, omega=10.0 - 0.5 * np.arange(8)), dict(n=1, omega=12.0),
+              dict(n=8, mode='bi', omega=12.0, phi=30.0 + 0.25 * np.arange(8)),
+              dict(n=8, mode='bi', omega=12.0, chi=20.0 + 0.25 * np.arange(8)),
+              dict(n=9, **{D + 'data': np.zeros((8, 256, 128), np.uint32)})]
+
+
+@pytest.mark.parametrize('arguments', GOOD_CASES)
+def test_the_row_of_the_header_is_the_checked_row_but_for_the_remark(tmp_path, arguments):
+    listed = head(tmp_path, **arguments)
+    checked = dmccore.checkEntry(listed)
+    assert listed['remark'] == dmccore.NOT_CHECKED and listed['checked'] is False and checked['checked'] is True
+    assert same(dict(listed, remark='', checked=True), dict(checked, remark=''))
+    assert same(checked, dmccore.zebraEntry(listed['path']))
+
+
+@pytest.mark.parametrize('arguments, reason', [
+    ({'drop': ('entry1/sample/UB',)}, 'entry1/sample/UB is not in the file'),
+    ({'mode': 'xx'}, "the mode is 'xx'"),
+    ({D + 'distance': np.array([-1.0])}, 'must be positive'),
+    ({D + 'data': np.zeros((8, 256, 64), np.uint32)}, 'has the shape'),
+    ({'units': {'entry1/ZEBRA/area_detector2/distance': 'm'}}, "is in 'm'"),
+    ({'n': 12, 'omega': np.where(np.arange(12) == 5, 10.0, 10.0 + 0.5 * np.arange(12))}, 'frame 5'),
+    ({'phi': 3.0}, 'normal-beam scan with phi at 3.000')])
+def test_what_the_check_finds_comes_with_the_check_and_is_what_it_was(tmp_path, arguments, reason):
+    listed = head(tmp_path, **arguments)
+    assert 'error' not in listed and listed['remark'] == dmccore.NOT_CHECKED
+    checked = dmccore.checkEntry(listed)
+    assert reason in checked['remark'] and same(checked, dmccore.zebraEntry(listed['path']))
+
+
+def test_a_scan_opens_each_file_once(tmp_path, monkeypatch):
+    for k in range(5):
+        put(tmp_path, 'zebra2026n%06d.hdf' % (k + 1), n=8)
+    (tmp_path / 'zebra2026n000009.hdf').write_bytes(b'not an hdf file')
+    opened = []
+    real = h5py.File
+
+    class Counting(real):
+        def __init__(self, name, *args, **kwargs):
+            opened.append(os.path.basename(str(name)))
+            super(Counting, self).__init__(name, *args, **kwargs)
+    monkeypatch.setattr(h5py, 'File', Counting)
+    entries = dmccore.scanFolder(str(tmp_path), reuse=False)
+    assert len(entries) == 6 and sorted(opened) == sorted(e['name'] for e in entries)
+
+
+def test_the_rows_are_handed_on_in_blocks_as_they_are_read(tmp_path, monkeypatch):
+    for k in range(7):
+        put(tmp_path, 'zebra2026n%06d.hdf' % (k + 1))
+    monkeypatch.setattr(dmccore, 'BLOCK', 3)
+    monkeypatch.setattr(dmccore, 'BLOCK_SECONDS', 1e9)
+    blocks = []
+    entries = dmccore.scanFolder(str(tmp_path), reuse=True, found=lambda rows: blocks.append([e['numor'] for e in rows]))
+    assert blocks == [[1, 2, 3], [4, 5, 6], [7]] and [e['numor'] for e in entries] == list(range(1, 8))
+    put(tmp_path, 'zebra2026n000008.hdf')
+    blocks.clear()
+    dmccore.scanFolder(str(tmp_path), reuse=True, found=lambda rows: blocks.append([e['numor'] for e in rows]))
+    assert blocks == [list(range(1, 8)), [8]]               # those kept first, at once
+
+
 # --- the catalogue that is kept
+
+def test_a_checked_row_is_kept_and_comes_back_with_the_next_scan(tmp_path):
+    put(tmp_path, 'zebra2026n000001.hdf')
+    put(tmp_path, 'zebra2026n000002.hdf', drop=('entry1/sample/UB',))
+    first = dmccore.scanFolder(str(tmp_path), reuse=True)
+    dmccore.rememberChecked([dmccore.checkEntry(e) for e in first])
+    read = []
+    again = dmccore.scanFolder(str(tmp_path), reuse=True, progress=lambda done, total, name: read.append(name))
+    assert read == [] and [e['checked'] for e in again] == [True, True]
+    assert again[0]['remark'] == '' and 'entry1/sample/UB is not in the file' in again[1]['error']
+    # a check that is asked for is done for the rows that were only listed
+    put(tmp_path, 'zebra2026n000003.hdf')
+    dmccore.scanFolder(str(tmp_path), reuse=True)
+    read.clear()
+    dmccore.scanFolder(str(tmp_path), reuse=True, check=True, progress=lambda done, total, name: read.append(name))
+    assert read == ['zebra2026n000003.hdf']
+
+
+def test_a_catalogue_of_version_2_is_taken_as_checked(tmp_path):
+    import json
+    path = put(tmp_path, 'zebra2026n000001.hdf')
+    other = put(tmp_path, 'zebra2026n000002.hdf')
+    rows = {path: dict(dmccore.zebraEntry(path)), other: dict(dmccore.zebraEntry(other), error='in use', remark='in use')}
+    for row in rows.values():
+        row.pop('checked')
+    with open(dmccore.cachePath(str(tmp_path)), 'w') as fh:
+        json.dump({'version': 2, 'entries': {p: {'key': dmccore._cacheKey(p), 'entry': row} for p, row in rows.items()}}, fh)
+    read = []
+    entry, again = dmccore.scanFolder(str(tmp_path), reuse=True, progress=lambda done, total, name: read.append(name))
+    assert read == ['zebra2026n000002.hdf'] and entry['checked'] is True and entry['remark'] == ''
+    assert 'error' not in again and again['remark'] == dmccore.NOT_CHECKED
+
 
 def test_the_catalogue_is_reused_for_files_that_have_not_changed(tmp_path):
     put(tmp_path, 'zebra2026n000001.hdf')
@@ -262,8 +369,79 @@ def test_the_tab_shows_the_files_and_the_reasons(window, tmp_path):
     assert window.filesTab.table.rowCount() == 2 and window.complaints == []
     good, bad = rowOf(window, 'zebra2026n000021.hdf'), rowOf(window, 'zebra2026n000022.hdf')
     assert [cell(window, good, h) for h in ('numor', 'mode', 'axis', 'frames')] == ['21', 'nb', 'omega', '8']
-    assert cell(window, good, 'remark') == '' and 'entry1/sample/UB is not in the file' in cell(window, bad, 'remark')
+    assert cell(window, good, 'remark') == cell(window, bad, 'remark') == 'not checked yet'
     assert [float(cell(window, good, h)) for h in ('gamma', 'nu', 'distance')] == [24.0, 13.0, 538.0]
+    # loading checks the frames: the reason of the one that is refused is in its row, and kept for the next scan
+    window.filesTab.table.selectAll()
+    window.filesTab.loadSelected()
+    window.wait(lambda: window.filesTab.loadThread is None)
+    good, bad = rowOf(window, 'zebra2026n000021.hdf'), rowOf(window, 'zebra2026n000022.hdf')
+    assert cell(window, good, 'remark') == '' and 'entry1/sample/UB is not in the file' in cell(window, bad, 'remark')
+    assert window.filesTab.table.item(bad, 0).foreground().color().name() == '#c62828'
+    scan(window, tmp_path)
+    assert 'entry1/sample/UB is not in the file' in cell(window, rowOf(window, 'zebra2026n000022.hdf'), 'remark')
+
+
+def fakeFolder(monkeypatch, folders, gate=None, at=None, read=None):
+    """Folders of made-up files, {folder: number of files}; reading the file number `at` of a folder waits for `gate`."""
+    calls = read if read is not None else []
+    monkeypatch.setattr(dmccore, 'findFiles', lambda folder: [os.path.join(folder, 'zebra2026n%06d.hdf' % (k + 1))
+                                                              for k in range(folders[folder])])
+
+    def entry(path):
+        calls.append(path)
+        year, number = dmccore.parseNumor(path)
+        if gate is not None and number == at:
+            assert gate.wait(30)
+        return dict(dmccore._UNKNOWN, path=path, name=os.path.basename(path), year=year, numor=number, checked=False,
+                    remark=dmccore.NOT_CHECKED, mode='nb', frames=8, wavelength=1.178)
+    monkeypatch.setattr(dmccore, 'headerEntry', entry)
+    monkeypatch.setattr(dmccore, 'BLOCK', 50)
+    monkeypatch.setattr(dmccore, 'BLOCK_SECONDS', 1e9)
+    return calls
+
+
+def test_the_table_fills_while_the_files_are_read(window, tmp_path, monkeypatch):
+    import threading
+    gate = threading.Event()
+    fakeFolder(monkeypatch, {str(tmp_path): 200}, gate, at=101)
+    window.filesTab.folderEdit.setText(str(tmp_path))
+    window.filesTab.scan()
+    try:
+        window.wait(lambda: window.filesTab.table.rowCount() == 100, 30)
+        tab = window.filesTab
+        assert tab.thread is not None and tab.thread.isRunning() and '(101/200)' in tab.progress.format()
+        assert '100 of 100 shown' in tab.summary.text()
+        tab.table.selectRow(rowOf(window, 'zebra2026n000042.hdf'))      # the window can be used meanwhile
+        assert [e['numor'] for e in tab.selectedEntries()] == [42]
+    finally:
+        gate.set()
+    window.wait(lambda: window.filesTab.thread is None)
+    assert window.filesTab.table.rowCount() == 200 and len(window.filesTab.entries) == 200
+    assert [int(cell(window, i, 'numor')) for i in range(200)] == list(range(1, 201))
+    assert [e['numor'] for e in window.filesTab.selectedEntries()] == [42]       # what was picked stays picked
+
+
+def test_a_second_scan_stops_the_first(window, tmp_path, monkeypatch):
+    import threading
+    a, b = tmp_path / 'a', tmp_path / 'b'
+    a.mkdir()
+    b.mkdir()
+    gate = threading.Event()
+    read = fakeFolder(monkeypatch, {str(a): 500, str(b): 3}, gate, at=60)
+    window.filesTab.folderEdit.setText(str(a))
+    window.filesTab.scan()
+    window.wait(lambda: window.filesTab.table.rowCount() == 50, 30)
+    threading.Timer(0.5, gate.set).start()          # the first stops after the file it reads
+    window.filesTab.folderEdit.setText(str(b))
+    window.filesTab.scan()
+    window.wait(lambda: window.filesTab.thread is None)
+    for _ in range(20):
+        window.wait(lambda: True)
+    tab = window.filesTab
+    assert [e['path'] for e in tab.entries] == [str(b / ('zebra2026n%06d.hdf' % k)) for k in (1, 2, 3)]
+    assert tab.table.rowCount() == 3 and window.complaints == []
+    assert len([p for p in read if p.startswith(str(a))]) <= 62
 
 
 def test_a_blank_temperature_or_field_says_that_the_file_has_none(window, tmp_path):

@@ -33,7 +33,7 @@ from DMCpyZEBRA._tools import gauss_fit
 #  Constants
 # --------------------------------------------------------------------------- #
 
-CACHE_VERSION = 2          # bumped when a new field is recorded per file
+CACHE_VERSION = 3          # bumped when a new field is recorded per file (3: checked)
 
 # What shallowRead pulls out of every numor.  These are cheap: shallowRead
 # opens the HDF5 and reads only these entries, never the detector array, so a
@@ -186,25 +186,69 @@ _NUMBERS = dict(wavelength=zebraLoader.WAVELENGTH, distance=zebraLoader.DETECTOR
                 monitor=zebraLoader.MONITOR)
 
 
+#: the remark of a row read from the header only, until the file is loaded
+NOT_CHECKED = 'not checked yet'
+NOT_CHECKED_TIP = ('The frames and angles of this file are checked when it is loaded.  Until then from, to, step and the\n'
+                   'A3 range are those of all its frames, also of any with a wrong angle, and a file the check\n'
+                   'refuses is not yet red.')
+#: the columns that the check of the frames (zebraLoader.load) sets
+_CHECKED_KEYS = ('mode', 'frames', 'axis', 'remark', 'nA3', 'axisFrom', 'axisTo', 'axisStep', 'a3Step', 'a3Min', 'a3Max')
+
+
+def _readHeader(f):
+    """What can be read of the header of an open ZEBRA file, whatever is missing or wrong in it."""
+    if 'entry1/ZEBRA' not in f and 'entry1/zebra_mode' not in f:
+        raise ValueError('not a ZEBRA file (there is no entry1/ZEBRA in it)')
+    found = {}
+
+    def take(name, key, convert):
+        try:
+            found[name] = convert(f[key])
+        except Exception:
+            pass
+    for name, key in _TEXTS.items():
+        take(name, key, lambda item: _text(item[()]))
+    for name, key in _NUMBERS.items():
+        take(name, key, lambda item: _scalar(item[()]))
+    take('frames', zebraLoader.COUNTS, lambda item: int(item.shape[0]))
+    # a log of its own length: the mean of what was measured
+    take('temperature', 'entry1/sample/temperature', lambda item: measured(item[()]))
+    return found
+
+
 def _looseHeader(path):
     """What can be read of the header of a ZEBRA file, whatever is missing or wrong in it."""
-    found = {}
     with h5py.File(path, 'r') as f:
-        if 'entry1/ZEBRA' not in f and 'entry1/zebra_mode' not in f:
-            raise ValueError('not a ZEBRA file (there is no entry1/ZEBRA in it)')
+        return _readHeader(f)
 
-        def take(name, key, convert):
-            try:
-                found[name] = convert(f[key])
-            except Exception:
-                pass
-        for name, key in _TEXTS.items():
-            take(name, key, lambda item: _text(item[()]))
-        for name, key in _NUMBERS.items():
-            take(name, key, lambda item: _scalar(item[()]))
-        take('frames', zebraLoader.COUNTS, lambda item: int(item.shape[0]))
-        # a log of its own length: the mean of what was measured
-        take('temperature', 'entry1/sample/temperature', lambda item: measured(item[()]))
+
+def _anglesOf(f, frames):
+    """The columns of the angles as the file has them, without the check of the frames: the angle that moves, its first
+    and last value and its step, and the A3 range of all frames. Empty if they cannot be read."""
+    values = {}
+    for name, key in zebraLoader.ANGLES.items():
+        try:
+            v = np.ravel(np.asarray(f[key][()], dtype=float))
+        except Exception:
+            return {}
+        if v.size == 0:
+            return {}
+        values[name] = np.resize(v, frames) if v.size == 1 else v[:frames]
+    moving = [name for name, v in values.items() if v.size > 1 and np.isfinite(v).all()
+              and np.ptp(v) > zebraLoader.RESTS_WITHIN]
+    if len(moving) > 1:
+        links = [name for name in moving if 'entry1/area_detector2/' + zebraLoader.SCAN_LINKS[name] in f]
+        moving = links if len(links) == 1 else []
+    found = {'nA3': 1, 'axis': moving[0] if moving else ''}
+    if moving:
+        v = values[moving[0]]
+        step = float(np.median(np.diff(v)))
+        found.update(axisFrom=float(v[0]), axisTo=float(v[-1]), axisStep=step, a3Step=abs(step))
+        if moving[0] == 'omega':
+            found['nA3'] = int(frames)
+    omega = values['omega'][np.isfinite(values['omega'])]
+    if omega.size:
+        found.update(a3Min=float(-omega.max()), a3Max=float(-omega.min()))
     return found
 
 
@@ -242,11 +286,58 @@ def _reason(error, path):
     return text.replace(path + ': ', '', 1).replace(path, os.path.basename(path))
 
 
-def zebraEntry(path):
-    """One row of the catalogue from a ZEBRA file. One that cannot be read has the reason in 'error' and 'remark',
-    and what could be read of its header."""
+def headerEntry(path):
+    """One row of the catalogue from the header of a ZEBRA file, read in one opening of the file and without the check of
+    its frames: 'checked' is False and the remark says so. One that cannot be read as a ZEBRA file has the reason in
+    'error' and 'remark'."""
     year, number = parseNumor(path)
-    entry = dict(_UNKNOWN, path=path, name=os.path.basename(path), year=year, numor=number)
+    entry = dict(_UNKNOWN, path=path, name=os.path.basename(path), year=year, numor=number, checked=False)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            try:
+                f = h5py.File(path, 'r')
+            except OSError as error:
+                raise zebraLoader.ZebraFileError('not a readable HDF file: {0}'.format(error))
+            with f:
+                entry.update(_readHeader(f))
+                if entry['frames'] > 0:
+                    entry.update(_anglesOf(f, entry['frames']))
+        entry['remark'] = NOT_CHECKED
+    except Exception as error:
+        entry['error'] = entry['remark'] = _reason(error, path)
+    return entry
+
+
+def checkEntry(entry):
+    """The row of a file with the check of its frames (zebraLoader.load): what is wrong with them in the remark, and the
+    reason in 'error' if the file cannot be used. The same row as zebraEntry gives."""
+    if entry.get('checked'):
+        return entry
+    path = entry['path']
+    if 'error' in entry:                    # the header could not be read: read all again, it may be there now
+        return zebraEntry(path)
+    out = dict(entry, checked=True)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')         # what is wrong with the frames is in the row
+            scan = zebraLoader.load(path)
+            out.update(_scanOf(scan))
+    except Exception as error:
+        # as if the angles had not been read: only the header, and the reason
+        out.update((key, _UNKNOWN[key]) for key in _CHECKED_KEYS if key not in ('mode', 'frames'))
+        out['error'] = out['remark'] = _reason(error, path)
+        return out
+    if zebraLoader.normalBeamProblem(scan):
+        out['error'] = out['remark'] = _reason(zebraLoader.ZebraFileError(zebraLoader.normalBeamProblem(scan)), path)
+    return out
+
+
+def zebraEntry(path):
+    """One row of the catalogue from a ZEBRA file, with the check of its frames. One that cannot be read has the reason in
+    'error' and 'remark', and what could be read of its header."""
+    year, number = parseNumor(path)
+    entry = dict(_UNKNOWN, path=path, name=os.path.basename(path), year=year, numor=number, checked=True)
     try:
         with warnings.catch_warnings():
             warnings.simplefilter('ignore')         # what is wrong with the frames is in the row
@@ -263,22 +354,38 @@ def zebraEntry(path):
     return entry
 
 
-def scanFiles(paths, progress=None, stop=None):
+#: the rows of a scan of a folder are handed on in blocks of this many, or after this many seconds
+BLOCK, BLOCK_SECONDS = 50, 0.5
+
+
+def scanFiles(paths, progress=None, stop=None, check=False, found=None):
     """Catalogue a list of numor files.
 
     progress(done, total, name) is called per file; stop() may return True to
     abandon the scan early.  Files that cannot be read are reported with an
     'error' key rather than aborting the whole scan -- a beamtime folder
-    routinely contains a half-written numor.
+    routinely contains a half-written numor.  check: also check the frames of
+    each file (zebraEntry), not only read the header (headerEntry).  found(rows)
+    is given the rows as they are read, in blocks (BLOCK, BLOCK_SECONDS).
     """
-    entries = []
+    import time
+    read = zebraEntry if check else headerEntry
+    entries, block = [], []
     total = len(paths)
+    last = time.monotonic()
     for i, path in enumerate(paths):
         if stop is not None and stop():
             break
         if progress is not None:
             progress(i + 1, total, os.path.basename(path))
-        entries.append(zebraEntry(path))
+        entries.append(read(path))
+        if found is not None:
+            block.append(entries[-1])
+            if len(block) >= BLOCK or time.monotonic() - last >= BLOCK_SECONDS:
+                found(block)
+                block, last = [], time.monotonic()
+    if found is not None and block:
+        found(block)
     return entries
 
 
@@ -313,9 +420,13 @@ def loadCache(folder):
             blob = json.load(fh)
     except (IOError, OSError, ValueError):
         return {}
-    if blob.get('version') != CACHE_VERSION:
+    entries = blob.get('entries', {})
+    if blob.get('version') == 2:            # the rows of version 2 were all checked; one that could not be read is tried again
+        for hit in entries.values():
+            hit['entry']['checked'] = 'error' not in hit['entry']
+    elif blob.get('version') != CACHE_VERSION:
         return {}
-    return blob.get('entries', {})
+    return entries
 
 
 def _saveCache(folder, entries):
@@ -326,27 +437,57 @@ def _saveCache(folder, entries):
         path = cachePath(folder)
         if not os.path.isdir(os.path.dirname(path)):
             os.makedirs(os.path.dirname(path))
-        with open(path, 'w') as fh:
+        # written beside it and then put in its place: the scan and a load may both write it
+        import threading
+        part = '{0}.{1}.{2}.part'.format(path, os.getpid(), threading.get_ident())
+        with open(part, 'w') as fh:
             json.dump(blob, fh)
+        os.replace(part, path)
     except (IOError, OSError):
         pass       # the cache is optional
 
 
-def scanFolder(folder, reuse=True, progress=None, stop=None):
-    """Catalogue every numor in a folder, reusing the on-disk cache."""
+def rememberChecked(rows):
+    """Put checked rows into the catalogue kept of their folders, so that the next scan has them."""
+    byFolder = {}
+    for row in rows:
+        if row.get('checked') and row.get('path'):
+            byFolder.setdefault(os.path.dirname(row['path']), []).append(row)
+    for folder, some in byFolder.items():
+        kept = dict((path, hit['entry']) for path, hit in loadCache(folder).items()
+                    if hit.get('key') == _cacheKey(path))
+        kept.update((row['path'], row) for row in some)
+        _saveCache(folder, list(kept.values()))
+
+
+def _reusable(hit, path, check):
+    """A kept row that can be used again: of the same file, read (one whose header could not be read may have been in
+    use, and is tried again), and checked if a check is asked for."""
+    if not hit or hit.get('key') != _cacheKey(path):
+        return False
+    entry = hit['entry']
+    if 'error' in entry and not entry.get('checked'):
+        return False
+    return entry.get('checked', False) or not check
+
+
+def scanFolder(folder, reuse=True, progress=None, stop=None, check=False, found=None):
+    """Catalogue every numor in a folder, reusing the on-disk cache. Only the headers are read (headerEntry), unless
+    check. found(rows) is given the rows as they come: first those of the cache, then the others in blocks."""
     paths = findFiles(folder)
     cache = loadCache(folder) if reuse else {}
     entries = []
     fresh = []
     for path in paths:
         hit = cache.get(path)
-        # one that could not be read may have been in use, and is tried again
-        if hit and hit.get('key') == _cacheKey(path) and 'error' not in hit['entry']:
+        if _reusable(hit, path, check):
             entries.append(hit['entry'])
         else:
             fresh.append(path)
+    if found is not None and entries:
+        found(list(entries))
     if fresh:
-        entries.extend(scanFiles(fresh, progress=progress, stop=stop))
+        entries.extend(scanFiles(fresh, progress=progress, stop=stop, check=check, found=found))
     entries.sort(key=lambda e: _order(e.get('numor'), e['name']))
     _saveCache(folder, entries)
     return entries

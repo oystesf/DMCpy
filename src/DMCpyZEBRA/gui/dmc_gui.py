@@ -64,7 +64,7 @@ from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT as Navigatio
 from matplotlib.figure import Figure
 
 from DMCpyZEBRA.gui import dmccore
-from DMCpyZEBRA import DataSet, DataFile, UB, Integration, flatPanel, zebraUB
+from DMCpyZEBRA import DataSet, DataFile, UB, Integration, flatPanel, zebraUB, autoUB
 
 
 def useQtBackend():
@@ -729,10 +729,11 @@ class Canvas(QtWidgets.QWidget):
 # --------------------------------------------------------------------------- #
 
 class ScanWorker(QtCore.QObject):
-    """Catalogue a folder off the GUI thread."""
+    """Catalogue a folder off the GUI thread, from the headers; the rows are handed on in blocks as they are read."""
 
     progress = Signal(int, int, str)
-    finished = Signal(list)
+    found = Signal(object)          # the rows themselves, not copies: a row picked while the scan runs is the row it ends with
+    finished = Signal(object)
     failed = Signal(str)
 
     def __init__(self, folder, reuse=True):
@@ -749,7 +750,7 @@ class ScanWorker(QtCore.QObject):
             entries = dmccore.scanFolder(
                 self.folder, reuse=self.reuse,
                 progress=lambda d, t, n: self.progress.emit(d, t, n),
-                stop=lambda: self._stop)
+                stop=lambda: self._stop, found=lambda rows: self.found.emit(list(rows)))
             self.finished.emit(entries)
         except Exception:
             self.failed.emit(traceback.format_exc())
@@ -766,23 +767,27 @@ class LoadWorker(QtCore.QObject):
     finished = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, paths, anyway=()):
+    def __init__(self, paths, anyway=(), rows=None):
         super(LoadWorker, self).__init__()
         self.paths = paths
         self.anyway = set(anyway)
+        self.rows = rows or {}          # path: the row of the Files tab, whose frames are checked here if not yet
         self._stop = False
 
     def stop(self):
         self._stop = True
 
     def run(self):
-        """One file that is refused does not stop the others. Emits (DataSet or None, what was refused)."""
+        """One file that is refused does not stop the others. Emits (DataSet or None, what was refused, the rows of the Files
+        tab that are checked now)."""
         try:
-            dfs, refused = [], []
+            dfs, refused, checked = [], [], []
             for i, path in enumerate(self.paths):
                 if self._stop:
                     break
                 self.progress.emit(i + 1, len(self.paths), os.path.basename(path))
+                if path in self.rows and not self.rows[path].get('checked'):
+                    checked.append(dmccore.checkEntry(self.rows[path]))
                 try:
                     dfs.append(DataFile.loadDataFile(path, useBadFrames=path in self.anyway))
                 except Exception as error:
@@ -790,7 +795,7 @@ class LoadWorker(QtCore.QObject):
                     text = ' '.join(str(error).split())
                     refused.append({'path': path, 'text': '%s: %s' % (os.path.basename(path), text.replace(path, '').lstrip(': ')),
                                     'cure': 'useBadFrames=True' in text})
-            self.finished.emit((DataSet.DataSet(dfs) if dfs else None, refused))
+            self.finished.emit((DataSet.DataSet(dfs) if dfs else None, refused, checked))
         except Exception:
             self.failed.emit(traceback.format_exc())
 
@@ -809,8 +814,11 @@ class FilesTab(QtWidgets.QWidget):
         super(FilesTab, self).__init__()
         self.main = main
         self.entries = []
+        self.rows = []
+        self._checked = {}      # path: (key of the file, its row) checked on loading, in case a scan running meanwhile lists it
         self.thread = None
         self.worker = None
+        self._stopped = []
         self.loadThread = None
         self.loadWorker = None
         self._build()
@@ -825,6 +833,8 @@ class FilesTab(QtWidgets.QWidget):
         browse = QtWidgets.QPushButton('Browse...')
         browse.clicked.connect(self._browse)
         self.scanButton = QtWidgets.QPushButton('Scan')
+        self.scanButton.setToolTip('List the files of the folder from their headers; the table fills as they are read.\n'
+                                   'Scan again while it reads: the reading is stopped and starts anew.')
         self.scanButton.clicked.connect(self.scan)
         self.rescanBox = QtWidgets.QCheckBox('re-read all')
         self.rescanBox.setToolTip(
@@ -956,35 +966,87 @@ class FilesTab(QtWidgets.QWidget):
             errorBox(self, APP_NAME, 'Not a folder:\n%s' % folder)
             return
         if self.thread is not None:
-            return
+            self._cancelScan()
+        self.entries, self.rows = [], []
+        self.table.setRowCount(0)
         self.worker = ScanWorker(folder, not self.rescanBox.isChecked())
         self.thread = QtCore.QThread(self)
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
         self.worker.progress.connect(self._progress)
+        self.worker.found.connect(self._found)
         self.worker.finished.connect(self._scanDone)
         self.worker.failed.connect(self._scanFailed)
         self.progress.setVisible(True)
-        self.scanButton.setEnabled(False)
         self.statusMessage.emit('scanning %s' % folder)
         self.thread.start()
 
+    def _cancelScan(self):
+        """Stop the scan that is running and forget what it still sends: it stops after the file it reads."""
+        worker, thread = self.worker, self.thread
+        for signal in (worker.progress, worker.found, worker.finished, worker.failed):
+            try:
+                signal.disconnect()
+            except (TypeError, RuntimeError):
+                pass
+        worker.stop()
+        thread.quit()
+        thread.wait(30000)
+        self._stopped.append(worker)    # kept, so that what it sent before it stopped is still known as its own
+        self.thread = self.worker = None
+
+    def _fromRunningScan(self):
+        """Whether a signal comes from the scan that runs now, not from one that was stopped (a signal called directly counts)."""
+        sender = self.sender()
+        return sender is None or sender is self.worker or not isinstance(sender, ScanWorker)
+
     def _progress(self, done, total, name):
+        if not self._fromRunningScan():
+            return
         self.progress.setMaximum(max(total, 1))
         self.progress.setValue(done)
         self.progress.setFormat('%s  (%d/%d)' % (name, done, total))
 
+    def _found(self, rows):
+        """A block of rows of the scan that runs: shown at once, below those already there."""
+        if not self._fromRunningScan():
+            return
+        rows = [self._checkedRow(e) for e in rows]
+        self.entries.extend(rows)
+        self._seedFilters()
+        self._appendRows(self._filtered(rows))
+        self._summarise(self.rows)
+
+    def _checkedRow(self, entry):
+        """The row checked on loading in place of the one of the header, if its file has not changed since."""
+        kept = self._checked.get(entry['path'])
+        return kept[1] if kept and kept[0] == dmccore._cacheKey(entry['path']) else entry
+
     def _scanDone(self, entries):
-        self.entries = entries
+        if not self._fromRunningScan():
+            return
         self._finishThread()
+        entries = [self._checkedRow(e) for e in entries]
+        self.entries = entries
+        if self._checked:
+            dmccore.rememberChecked([e for e in entries if self._checked.get(e['path'], (None, None))[1] is e])
         bad = [e for e in entries if 'error' in e]
         self.statusMessage.emit('%d files catalogued%s'
                                 % (len(entries),
                                    ', %d unreadable' % len(bad) if bad else ''))
         self._seedFilters()
-        self.repopulate()
+        rows = self.selected()
+        if len(rows) == self.table.rowCount() == len(self.rows) and set(id(e) for e in rows) == set(id(e) for e in self.rows):
+            self.rows = rows                # all shown already, as they came: kept, with what is picked in it
+            self.table.resizeColumnsToContents()
+            self._summarise(rows)
+            self.catalogueReady.emit(rows)
+        else:
+            self.repopulate()
 
     def _scanFailed(self, tb):
+        if not self._fromRunningScan():
+            return
         self._finishThread()
         sys.stderr.write(tb)
         errorBox(self, APP_NAME, 'Scan failed.\n\n%s'
@@ -1030,8 +1092,12 @@ class FilesTab(QtWidgets.QWidget):
 
     def selected(self):
         """The catalogue rows that pass the filters."""
+        return self._filtered(self.entries)
+
+    def _filtered(self, entries):
+        """Those of some catalogue rows that pass the filters."""
         return dmccore.applyFilters(
-            self.entries,
+            entries,
             wavelength=self._span(self.lamMin, self.lamMax),
             temperature=self._span(self.tMin, self.tMax),
             field=self._span(self.bMin, self.bMax),
@@ -1040,32 +1106,72 @@ class FilesTab(QtWidgets.QWidget):
             lastNumor=self.lastSpin.value() or None,
             search=self.searchEdit.text())
 
+    def _fillRow(self, i, entry):
+        unchecked = entry.get('remark') == dmccore.NOT_CHECKED
+        for j, (key, _, fmt) in enumerate(FILE_COLUMNS):
+            v = entry.get(key, '')
+            numeric = isinstance(v, (int, float, np.floating, np.integer))
+            if fmt and numeric and np.isfinite(v):
+                text = fmt.format(v)
+            elif v is None or (numeric and not np.isfinite(v)):
+                text = ''
+            else:
+                text = str(v)
+            item = (NumericItem(text, v) if numeric
+                    else QtWidgets.QTableWidgetItem(text))
+            item.setFlags(QtCore.Qt.ItemIsEnabled | QtCore.Qt.ItemIsSelectable)
+            if 'error' in entry:
+                item.setForeground(QtGui.QBrush(QtGui.QColor('#c62828')))
+            if unchecked:
+                item.setToolTip(dmccore.NOT_CHECKED_TIP)
+                if key == 'remark':
+                    item.setForeground(QtGui.QBrush(QtGui.QColor('#757575')))
+            elif entry.get('remark'):
+                item.setToolTip(entry['remark'])
+            if text == '' and key in NOT_IN_FILE:
+                item.setToolTip('\n'.join([NOT_IN_FILE[key]] + ([entry['remark']] if entry.get('remark') and not unchecked else [])))
+            item.setData(PATH_ROLE, entry['path'])
+            self.table.setItem(i, j, item)
+
+    def _appendRows(self, entries):
+        """Rows below those of the table, sorted in as the table is sorted."""
+        if not entries:
+            return
+        start = self.table.rowCount()
+        self.table.setSortingEnabled(False)
+        self.table.setRowCount(start + len(entries))
+        for k, entry in enumerate(entries):
+            self._fillRow(start + k, entry)
+        self.table.setSortingEnabled(True)
+        if start == 0:
+            self.table.resizeColumnsToContents()
+        self.rows.extend(entries)
+
+    def applyChecked(self, checked):
+        """Rows whose frames were checked on loading, in place of those of their headers: in the table, the catalogue and the
+        catalogue kept on disk."""
+        if not checked:
+            return
+        by = dict((e['path'], e) for e in checked)
+        for e in checked:
+            self._checked[e['path']] = (dmccore._cacheKey(e['path']), e)
+        self.entries = [by.get(e['path'], e) for e in self.entries]
+        self.rows = [by.get(e['path'], e) for e in self.rows]
+        self.table.setSortingEnabled(False)
+        for i in range(self.table.rowCount()):
+            item = self.table.item(i, 0)
+            if item is not None and item.data(PATH_ROLE) in by:
+                self._fillRow(i, by[item.data(PATH_ROLE)])
+        self.table.setSortingEnabled(True)
+        dmccore.rememberChecked(checked)
+
     def repopulate(self):
         rows = self.selected()
-        self.rows = rows
+        self.rows = list(rows)
         self.table.setSortingEnabled(False)
         self.table.setRowCount(len(rows))
         for i, entry in enumerate(rows):
-            for j, (key, _, fmt) in enumerate(FILE_COLUMNS):
-                v = entry.get(key, '')
-                numeric = isinstance(v, (int, float, np.floating, np.integer))
-                if fmt and numeric and np.isfinite(v):
-                    text = fmt.format(v)
-                elif v is None or (numeric and not np.isfinite(v)):
-                    text = ''
-                else:
-                    text = str(v)
-                item = (NumericItem(text, v) if numeric
-                        else QtWidgets.QTableWidgetItem(text))
-                item.setFlags(QtCore.Qt.ItemIsEnabled | QtCore.Qt.ItemIsSelectable)
-                if 'error' in entry:
-                    item.setForeground(QtGui.QBrush(QtGui.QColor('#c62828')))
-                if entry.get('remark'):
-                    item.setToolTip(entry['remark'])
-                if text == '' and key in NOT_IN_FILE:
-                    item.setToolTip('\n'.join([NOT_IN_FILE[key]] + ([entry['remark']] if entry.get('remark') else [])))
-                item.setData(PATH_ROLE, entry['path'])
-                self.table.setItem(i, j, item)
+            self._fillRow(i, entry)
         self.table.setSortingEnabled(True)
         self.table.resizeColumnsToContents()
         self._summarise(rows)
@@ -1128,7 +1234,8 @@ class FilesTab(QtWidgets.QWidget):
         self._startLoading([e['path'] for e in entries])
 
     def _startLoading(self, paths, anyway=()):
-        self.loadWorker = LoadWorker(paths, anyway)
+        wanted = set(paths)
+        self.loadWorker = LoadWorker(paths, anyway, dict((e['path'], e) for e in self.entries if e['path'] in wanted))
         self.loadThread = QtCore.QThread(self)
         self.loadWorker.moveToThread(self.loadThread)
         self.loadThread.started.connect(self.loadWorker.run)
@@ -1144,7 +1251,8 @@ class FilesTab(QtWidgets.QWidget):
     def _loadDone(self, result):
         paths = self._loadingPaths
         self._finishLoadThread()
-        ds, refused = result
+        ds, refused, checked = result
+        self.applyChecked(checked)
         shown = lambda some: '\n'.join(r['text'] for r in some[:8]) + ('\nand %d more' % (len(some) - 8) if len(some) > 8 else '')
         curable = [r for r in refused if r['cure']]
         lost = [r for r in refused if not r['cure']]
@@ -2194,9 +2302,17 @@ class UBTab(QtWidgets.QWidget):
             'tried against all pairs of reflections that fit in length and angle, and\n'
             'the orientation that explains most peaks is applied.\n\n'
             'It needs the right cell (and centring, and propagation vector if the\n'
-            'strong peaks are satellites) and is refused when it explains too little.\n'
-            'Which of the equivalent settings of the lattice comes out is arbitrary.')
+            'strong peaks are satellites) and is refused when it explains too little,\n'
+            'or when another orientation explains as much.  Of the equivalent settings\n'
+            'it takes the one nearest the UB of the file, if the files have one.\n\n'
+            'With an empty peak table it first finds the peaks in the loaded scans itself\n'
+            '(those at the edge of the data or on a powder ring flagged); with peaks in the\n'
+            'table, collected in the 3D viewer or found before, it uses those that are ticked.')
         self.autoIndexButton.clicked.connect(self.autoIndex)
+        self.alignedBox = QtWidgets.QCheckBox('aligned: the plane of p1 and p2 is horizontal')
+        self.alignedBox.setToolTip('The crystal is aligned with the plane of p1 and p2 (Sample tab) horizontal,\n'
+                                   'within %g degrees, and only the turn about the A3 axis is unknown: one\n'
+                                   'reflection is then enough.  Unticked: the crystal is not aligned at all.' % autoUB.TILT)
         self.friedelButton = QtWidgets.QPushButton('Check Friedel pairs')
         self.friedelButton.setToolTip(
             'The sample height from the reflections measured at both h and -h, with no\n'
@@ -2209,8 +2325,10 @@ class UBTab(QtWidgets.QWidget):
         unknown = QtWidgets.QGroupBox('Unknown orientation: index without a seed')
         unknownRow = QtWidgets.QHBoxLayout(unknown)
         unknownRow.addWidget(self.autoIndexButton)
-        unknownRow.addWidget(label('Uses the cell, centring and propagation vector, and the peaks in the table (collect them '
-                                   'in the 3D viewer).  The UB in use is replaced only if you choose it.'))
+        unknownRow.addWidget(self.alignedBox)
+        unknownRow.addWidget(label('Uses the cell, centring and propagation vector, and the peaks in the table (collected in the '
+                                   '3D viewer), or finds them itself when the table is empty.  The UB in use is replaced only '
+                                   'if you choose it.'))
         unknownRow.addStretch(1)
         outer.addWidget(unknown)
 
@@ -2232,6 +2350,9 @@ class UBTab(QtWidgets.QWidget):
         self.report.setReadOnly(True)
         self.report.setFont(monospace())
         self.report.setLineWrapMode(QtWidgets.QPlainTextEdit.NoWrap)
+        self.report.setPlaceholderText('A UB from the data: press Index without a seed (it finds the peaks itself, or uses the peaks '
+                                       'you collected in the 3D viewer). Tick aligned when the plane of p1 and p2 (Sample tab) is '
+                                       'horizontal.')
         split = QtWidgets.QSplitter(QtCore.Qt.Vertical)
         tableBox = QtWidgets.QWidget()
         tableLayout = QtWidgets.QVBoxLayout(tableBox)
@@ -3101,26 +3222,58 @@ class UBTab(QtWidgets.QWidget):
         if ds is None:
             errorBox(self, APP_NAME, 'Load some files first.')
             return
-        if not self.peaks:
-            errorBox(self, APP_NAME, 'Collect some peaks first: "Collect peaks" in the 3D viewer puts them in this table.')
-            return
         sample = self.main.sampleTab
+        if not self.peaks:
+            # nothing collected: the automatic search on the loaded scans, as Find peaks did; the table shows what it found
+            materials = [name for box, name in ((self.maskAl, 'aluminium'), (self.maskCu, 'copper')) if box.isChecked()]
+            try:
+                with Busy(self.main, 'looking for peaks'):
+                    self.peaks, search = UB.findPeaks(ds, materials=materials, sigmas=self.searchSigmas.value(),
+                                                      propagation=self.propagationVector())
+            except Exception:
+                reportException(self, 'Peak search')
+                return
+            self.refined = None
+            self.applyRefinedButton.setEnabled(False)
+            self._fillPeakTable()
+            if not self.peaks:
+                errorBox(self, APP_NAME, 'The automatic peak search found no peaks: %s' % search['message'])
+                self.report.setPlainText('peak search: ' + search['message'])
+                return
         self._readPeakTable()
+        usable = [p for p in self.peaks if p.get('status') != 'rejected']
+        searched = [p for p in usable if p.get('method') == 'search']
+        if len(searched) == len(usable):
+            source = '%d peaks found automatically, %d flagged (edge of the data or powder ring)' % (
+                len(usable), sum(1 for p in usable if p.get('edge') or p.get('ring')))
+        else:
+            source = 'the %s you collected%s' % ('peak' if len(usable) == 1 else '%d peaks' % len(usable),
+                                                 ' (%d of them found automatically)' % len(searched) if searched else '')
         cell = sample.unitCell()
+        plane = None
+        if self.alignedBox.isChecked():
+            try:
+                plane = (parseVector(sample.p1Edit.text()), parseVector(sample.p2Edit.text()))
+            except ValueError:
+                errorBox(self, APP_NAME, 'Type p1 and p2, the plane the crystal is aligned in, on the Sample tab first.')
+                return
+        # the UB the files carry only chooses which of the equivalent settings comes out
+        reference = ds[0].fileUB if all(getattr(df, 'fileUB', None) is not None and not zebraUB.problem(
+            df.fileUB / (2.0 * np.pi), df.fileCell) and zebraUB.same(ds[0].fileUB, df.fileUB) for df in ds) else None
         try:
             with Busy(self.main, 'indexing without a seed'):
-                found = UB.autoIndex(cell, self.peaks, self.centring.currentText(), self.propagationVector(),
-                                     tolerance=min(self.indexTolerance.value(), 0.05))
+                found = autoUB.findUB(cell, self.peaks, self.centring.currentText(), self.propagationVector(),
+                                      plane=plane, reference=reference, tolerance=min(self.indexTolerance.value(), 0.05))
         except Exception:
             reportException(self, 'Indexing')
             return
         if not found['ok']:
             errorBox(self, APP_NAME, 'No orientation found for the cell %s (centring %s).\n\n%s'
                      % (' '.join('%g' % c for c in cell), self.centring.currentText(), found['message']))
-            self.report.setPlainText('index without a seed: ' + found['message'])
+            self.report.setPlainText('\n'.join(['index without a seed, from ' + source + ':'] + found['lines']))
             return
         if sample.ubApplied and not self._chooseUB(np.asarray(ds[0].sample.UB, dtype=float), found['ub']):
-            self.report.setPlainText('index without a seed: ' + found['message'] + '\nThe current UB was kept.')
+            self.report.setPlainText('index without a seed, from %s: %s\nThe current UB was kept.' % (source, found['message']))
             return
         try:
             if sample.p1Edit.text().strip() and sample.p2Edit.text().strip():
@@ -3141,12 +3294,9 @@ class UBTab(QtWidgets.QWidget):
         self.refined = None
         self.applyRefinedButton.setEnabled(False)
         self._fillPeakTable()
-        self.report.setPlainText('\n'.join([
-            'index without a seed: ' + found['message'],
+        self.report.setPlainText('\n'.join(['index without a seed, from ' + source + ':'] + found['lines'] + [
             'Predict again with the new UB.',
-            'built on (%g %g %g) and (%g %g %g); which of the equivalent settings of the lattice this is'
-            % (tuple(found['pair'][0]) + tuple(found['pair'][1])),
-            'is arbitrary. Projection vectors (%g %g %g) and (%g %g %g).' % (tuple(p1) + tuple(p2)),
+            'Projection vectors (%g %g %g) and (%g %g %g).' % (tuple(p1) + tuple(p2)),
             self.indexedText(count),
             '', 'Next: Refine UB, then look at the predicted peaks in the 3D viewer.']))
         sample.describe()
