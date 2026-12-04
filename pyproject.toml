@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools >= 77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[project]
+name = "DMCpyZEBRA"
+version = "1.0.4"
+description = "DMCpy for ZEBRA: single-crystal data from the area detector of ZEBRA at PSI (flat-panel geometry UNVERIFIED), and from DMC."
+readme = "README.md"
+license-files = ["LICENSE"]
+requires-python = ">=3.8"
+dependencies = [
+  "matplotlib>=3",
+  "numpy>=1.14",
+  "h5py>=2.5",
+  "scipy>=1.7",
+  "pandas",
+]
+authors = [
+  {name = "Øystein S. Fjellvåg"},
+  {name = "Jakob Lass"},
+  {name = "Sam Moody"},
+  {name = "Zeno Maesen"},
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Science/Research",
+  "Topic :: Scientific/Engineering :: Physics",
+  "Programming Language :: Python :: 3",
+  "Operating System :: OS Independent",
+]
+
+[project.optional-dependencies]
+# compiled kernels for the cuts and the binning; without numba the same numbers come from numpy
+speed = ["numba>=0.57"]
+# the graphical front end
+gui = ["PyQt5"]
+
+[project.gui-scripts]
+zebragui = "DMCpyZEBRA.gui:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+DMCpyZEBRA = ["*.dat"]

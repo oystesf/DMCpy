@@ -1,0 +1,14 @@
+# caches, builds, local settings, data and pictures
+__pycache__/
+*.pyc
+.pytest_cache/
+numbacache/
+guicache/
+build/
+dist/
+*.egg-info/
+zebra_gui_config.json
+data/
+*.hdf
+*.npz
+*.png
