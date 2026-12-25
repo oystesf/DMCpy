@@ -12,7 +12,9 @@ rotation from the indexed reflections, weighted by how near they lie, index
 again) and compared by how near the peaks lie to their reflections. When the
 next best explains the peaks nearly as well (MARGIN), the answer is ambiguous
 and is not accepted. Of the equivalent settings the result takes the one
-nearest a reference UB (that of the file), or else the one nearest U = 1.
+with typed p1 and p2 horizontal, or the one nearest a reference UB (that of
+the file), or else one with (0 0 1) in the horizontal plane where a setting
+has it, the simplest indices, and nearest U = 1 (`chooseSetting`).
 
 Conventions as in UB.py: Q = UB hkl in 1/AA with 2 pi in UB, sample frame, z
 the A3 axis. Nothing here starts by itself and nothing is applied to a
@@ -36,8 +38,20 @@ UNINDEXED = 5
 CANDIDATES = 5
 #: the winner has to explain the peaks this much better (by `_closeness`) than the next solution, or it is ambiguous
 MARGIN = 0.15
+#: a cell is a new one (`newCell`) when a length differs by more than this part, or an angle by more than so many degrees
+NEW_CELL_LENGTH = 0.05
+NEW_CELL_ANGLE = 5.0
 
 _ALL = None
+
+
+def newCell(old, new, length=NEW_CELL_LENGTH, angle=NEW_CELL_ANGLE):
+    """True when `new` (a b c alpha beta gamma) is another cell than `old`, not an adjustment of it: a, b or c differs
+    by more than `length` of the old value, or alpha, beta or gamma by more than `angle` degrees. Another lattice type
+    changes an angle by more, or a length (a, b and c of a hexagonal cell made orthohexagonal, say). Each number is
+    compared alone, so a cell typed box by box is not new on the way unless it is new at the end."""
+    old, new = np.ravel(old).astype(float)[:6], np.ravel(new).astype(float)[:6]
+    return bool(np.any(np.abs(new[:3] - old[:3]) > length * np.abs(old[:3])) or np.any(np.abs(new[3:] - old[3:]) > angle))
 
 
 def _signedPermutations():
@@ -133,24 +147,113 @@ def keepingPlane(rotations, plane):
     return kept or [np.eye(3)]
 
 
-def chooseSetting(ub, cell, rotations, reference=None):
-    """The equivalent setting of a UB: the one nearest the reference, or without one the one nearest U = 1.
+def hklText(h):
+    return ' '.join('%g' % v for v in h)
 
-    U = 1 has a* along x and c along z (the A3 axis) of the sample frame.
+
+def planeTilt(ub, plane):
+    """The angle (degrees) between the plane of UB p1 and UB p2 and the horizontal; 90 when p1 and p2 are parallel."""
+    normal = np.cross(ub @ np.asarray(plane[0], dtype=float), ub @ np.asarray(plane[1], dtype=float))
+    size = np.linalg.norm(normal)
+    return 90.0 if size < 1e-12 else float(np.degrees(np.arccos(min(1.0, abs(normal[2]) / size))))
+
+
+def scatteringPlane(ub, most=3, tilt=TILT):
+    """The horizontal plane of a UB as a plane of the lattice, given by its two simplest reflections.
+
+    The plane is that of the zone axis [u v w] (|u|, |v|, |w| <= most) nearest the vertical, when it is within `tilt`
+    degrees of it; its reflections are the hkl with u h + v k + w l = 0.
+
+    Returns:
+
+        - [p1, p2, degrees]: the shortest reflection of the plane, the shortest one not parallel to it (among equally
+          short ones positive indices first, then h before k before l), and the angle between the plane and the
+          horizontal; None when no zone axis of such low indices is within `tilt` of the vertical. When (0 0 1) is in
+          the plane it is p2, upwards in the figures, and p1 the shortest reflection that makes a pair of axes with it
+          (every reflection of the plane at whole numbers of p1 and p2)
+    """
+    ub = np.asarray(ub, dtype=float)
+    span = np.arange(-most, most + 1)
+    W = np.array(list(itertools.product(span, span, span)))
+    W = W[np.any(W != 0, axis=1)]
+    W = W[np.gcd.reduce(np.abs(W), axis=1) == 1]
+    real = W @ np.linalg.inv(ub)                    # rows along the lattice directions [u v w] in the sample frame
+    angles = np.degrees(np.arccos(np.clip(np.abs(real[:, 2]) / np.linalg.norm(real, axis=1), 0.0, 1.0)))
+    best = int(np.argmin(angles))
+    if angles[best] > tilt:
+        return None
+    # [u v w] x (1 0 0), x (0 1 0) and x (0 0 1) lie in the plane with indices up to `most`: 2 most reaches past them
+    span = np.arange(-2 * most, 2 * most + 1)
+    H = np.array(list(itertools.product(span, span, span)))
+    H = H[(H @ W[best] == 0) & np.any(H != 0, axis=1)]
+    H = H[np.gcd.reduce(np.abs(H), axis=1) == 1]
+    length = np.linalg.norm(H @ ub.T, axis=1)
+    order = sorted(range(len(H)), key=lambda i: (round(float(length[i]), 6), -int(H[i].sum()), -int(H[i, 0]), -int(H[i, 1])))
+    if W[best][2] == 0:
+        for i in order:
+            pair = np.cross(H[i], [0, 0, 1])
+            if np.array_equal(pair, W[best]) or np.array_equal(pair, -W[best]):
+                return [[float(v) for v in H[i]], [0.0, 0.0, 1.0], float(angles[best])]
+    first = H[order[0]]
+    for i in order[1:]:
+        if np.any(np.cross(first, H[i]) != 0):
+            return [[float(v) for v in first], [float(v) for v in H[i]], float(angles[best])]
+    return None
+
+
+def _simplicity(plane):
+    """Positive indices first, then h before k before l: the smaller the better."""
+    return tuple(v for p in plane[:2] for v in (-sum(p), -p[0], -p[1]))
+
+
+def chooseSetting(ub, cell, rotations, reference=None, referenceName='the UB of the file', projection=None, tilt=TILT):
+    """The equivalent setting of a UB.
+
+    - With the projection vectors p1 and p2 (`projection`): only the settings that put them in the horizontal plane,
+      within `tilt` degrees, if any does; otherwise they are said not to be the plane and play no part.
+    - Then, with a reference UB, the one nearest it.
+    - Without one, unless p1 and p2 chose already: those with (0 0 1) in the horizontal plane when some have it and
+      some not (a cubic cell, say), so that it is p2, upwards in the figures; of them those whose horizontal plane has
+      the simplest indices (`scatteringPlane`); and of them the one nearest U = 1 (a* along x, c along z, the A3 axis).
+      Nearest U = 1 alone named a plane that holds c by whichever turn about c lay nearest: (0 0 1) and (2 -1 0) where
+      (1 1 0) was expected.
 
     Returns:
 
         - (UB M, words for the report)
     """
     ub = np.asarray(ub, dtype=float)
+    candidates = list(rotations)
+    parts, note, matched = [], '', False
+    if projection is not None:
+        tilts = np.array([planeTilt(ub @ M, projection) for M in candidates])
+        named = 'p1 (%s) and p2 (%s)' % (hklText(projection[0]), hklText(projection[1]))
+        if tilts.min() <= tilt:
+            candidates = [M for M, t in zip(candidates, tilts) if t <= tilts.min() + 0.01]
+            parts.append('with %s in the horizontal plane (%.2f deg from it)' % (named, tilts.min()))
+            matched = True
+        else:
+            note = '%s are in the horizontal plane of no equivalent setting (%.1f deg from it at best); ' % (named, tilts.min())
+    if reference is None and not matched:
+        planes = [scatteringPlane(ub @ M, tilt=tilt) for M in candidates]
+        if all(p is not None for p in planes):
+            upright = [i for i, p in enumerate(planes) if p[1] == [0.0, 0.0, 1.0]]
+            if 0 < len(upright) < len(planes):
+                candidates, planes = [candidates[i] for i in upright], [planes[i] for i in upright]
+                parts.append('with (0 0 1) in the horizontal plane, as p2')
+            simplest = min(_simplicity(p) for p in planes)
+            keep = [i for i, p in enumerate(planes) if _simplicity(p) == simplest]
+            candidates = [candidates[i] for i in keep]
+            parts.append('whose horizontal plane has the simplest indices, (%s) and (%s)'
+                         % (hklText(planes[keep[0]][0]), hklText(planes[keep[0]][1])))
     target = UB.bMatrix(cell) if reference is None else np.asarray(reference, dtype=float)
-    best = min(rotations, key=lambda M: _angle(_nearestRotation(ub @ M @ np.linalg.inv(target))))
+    best = min(candidates, key=lambda M: _angle(_nearestRotation(ub @ M @ np.linalg.inv(target))))
     chosen = ub @ best
     if reference is None:
-        return chosen, ('of the equivalent settings, the one nearest U = 1 (a* along x, c along the A3 axis); '
-                        'there is no UB to follow')
-    return chosen, ('of the equivalent settings, the one nearest the UB of the file (%.2f deg from it)'
-                    % _angle(_nearestRotation(chosen @ np.linalg.inv(target))))
+        parts.append('nearest U = 1 (a* along x, c along the A3 axis); there is no UB to follow')
+    else:
+        parts.append('nearest %s (%.2f deg from it)' % (referenceName, _angle(_nearestRotation(chosen @ np.linalg.inv(target)))))
+    return chosen, note + 'of the equivalent settings, the one ' + ', and of those the one '.join(parts)
 
 
 def _within(Q, tolerance, relative):
@@ -300,7 +403,7 @@ def _refine(ub, B, Q, within, centring, vectors, aligned, rounds=6):
     return ub, free
 
 
-def findUB(cell, peaks, centring='P', propagation=None, plane=None, reference=None, tolerance=0.05,
+def findUB(cell, peaks, centring='P', propagation=None, plane=None, reference=None, projection=None, tolerance=0.05,
            relative=RELATIVE, angle=1.5, tilt=TILT, strongest=None, minIntensity=0.5, minCount=None):
     """A UB from the cell and the peaks, with no reflection named.
 
@@ -317,6 +420,8 @@ def findUB(cell, peaks, centring='P', propagation=None, plane=None, reference=No
         - plane (tuple): (p1, p2) when the crystal is aligned with the plane of p1 and p2 horizontal; None when it
           is not aligned (default None)
         - reference (array): a UB whose setting the result takes (that of the file), or None (default None)
+        - projection (tuple): (p1, p2), the projection vectors typed or given by the file: of the equivalent settings
+          those that put them in the horizontal plane are taken, if any does (default None)
         - tolerance (float): 1/AA (default 0.05)
         - relative (float): the tolerance of a peak is at least this part of its |Q| (default RELATIVE)
         - angle (float): degrees, for the angle between two peaks without a plane (default 1.5)
@@ -331,7 +436,10 @@ def findUB(cell, peaks, centring='P', propagation=None, plane=None, reference=No
           'runnerUp' (None or dict 'count', 'intensityFraction', 'angle', 'closeness': how well it explains the
           peaks, as a part of how well the result does), 'ambiguous', 'free' (False when
           the data leave the turn about one direction to the plane), 'planeTilt' (degrees, with a plane),
-          'setting', 'pair', 'unindexed' (list of dicts 'q', 'length', 'rank', 'intensity'), 'message',
+          'setting', 'scatteringPlane' ([p1, p2, degrees] of `scatteringPlane`, or None), 'projectionTilt' (degrees
+          of the plane of `projection`, or None), 'oneLength' (True when, without a plane, the peaks it explains
+          all have one length: refused), 'pair', 'unindexed' (list of dicts 'q', 'length', 'rank',
+          'intensity'), 'message',
           'lines' (the report)
     """
     usable = [p for p in peaks if p.get('status') != 'rejected']
@@ -339,8 +447,9 @@ def findUB(cell, peaks, centring='P', propagation=None, plane=None, reference=No
     strongest = (12 if aligned else 8) if strongest is None else int(strongest)
     minCount = (1 if aligned else 3) if minCount is None else int(minCount)
     answer = {'ub': None, 'ok': False, 'aligned': aligned, 'count': 0, 'peaks': len(usable), 'intensityFraction': 0.0,
-              'runnerUp': None, 'ambiguous': False, 'free': False, 'planeTilt': None, 'setting': '', 'pair': None,
-              'unindexed': [], 'message': '', 'lines': []}
+              'runnerUp': None, 'ambiguous': False, 'free': False, 'planeTilt': None, 'setting': '',
+              'scatteringPlane': None, 'projectionTilt': None, 'oneLength': False, 'pair': None, 'unindexed': [],
+              'message': '', 'lines': []}
     if len(usable) < (1 if aligned else 2):
         answer['message'] = 'that needs at least %s' % ('one peak' if aligned else 'two peaks')
         return answer
@@ -392,15 +501,25 @@ def findUB(cell, peaks, centring='P', propagation=None, plane=None, reference=No
             break
     # aligned: only the settings that keep the plane of p1 and p2 that plane (a turn of 60 deg about c of a hexagonal
     # lattice makes (1 1 0) (-1 2 0), and the plane of p1 and p2 would no longer be the horizontal one)
-    ub, setting = chooseSetting(ub, cell, keepingPlane(rotations, plane) if aligned else rotations, reference)
+    ub, setting = chooseSetting(ub, cell, keepingPlane(rotations, plane) if aligned else rotations, reference,
+                                projection=projection, tilt=tilt)
     near, H, lattice = _explained(ub, Q, within, centring, vectors)
     answer['ambiguous'] = bool(answer['runnerUp'] is not None and answer['runnerUp']['closeness'] >= 1.0 - MARGIN)
     answer.update({'ub': ub, 'count': count, 'intensityFraction': fraction, 'free': bool(free), 'setting': setting,
                    'pair': [[float(v) for v in h] for h in pair if h is not None]})
-    answer['ok'] = bool(count >= minCount and fraction >= minIntensity and not answer['ambiguous'])
+    # Seen on a real scan: with the pieces of one powder ring flagged, five pieces of a weaker ring, all at one |Q|, were
+    # taken for one form of reflections and accepted. Without a plane, the peaks explained have to hold more than one
+    # length: one length is no test of the cell, and the pieces of a ring look the same.
+    explained = near & counted
+    lengths = np.linalg.norm(Q[explained], axis=1)
+    answer['oneLength'] = bool(not aligned and len(lengths) > 0 and np.ptp(lengths) <= within[explained].max())
+    answer['ok'] = bool(count >= minCount and fraction >= minIntensity and not answer['ambiguous']
+                        and not answer['oneLength'])
     if aligned:
-        normal = np.cross(ub @ np.asarray(plane[0], dtype=float), ub @ np.asarray(plane[1], dtype=float))
-        answer['planeTilt'] = float(np.degrees(np.arccos(min(1.0, abs(normal[2]) / np.linalg.norm(normal)))))
+        answer['planeTilt'] = planeTilt(ub, plane)
+    answer['scatteringPlane'] = scatteringPlane(ub, tilt=tilt)
+    if projection is not None:
+        answer['projectionTilt'] = planeTilt(ub, projection)
     order = np.argsort(-weight, kind='stable')
     rank = {int(i): r + 1 for r, i in enumerate(order)}
     for i in order:
@@ -414,14 +533,22 @@ def findUB(cell, peaks, centring='P', propagation=None, plane=None, reference=No
         answer['message'] += ('. Another orientation, %.1f deg away, explains the peaks nearly as well: ambiguous, '
                               'give more peaks%s'
                               % (answer['runnerUp']['angle'], '' if aligned else ' or the plane'))
+    elif answer['oneLength'] and count >= minCount and fraction >= minIntensity:
+        answer['message'] += ('. The peaks it explains all have one length, |Q| %.2f: that is no test of the cell, and '
+                              'the pieces of a powder ring look the same; give peaks of other lengths, or the plane'
+                              % float(np.median(lengths)))
     elif not answer['ok']:
         answer['message'] += ('. That is too little to be the orientation (it takes %d peaks and %.0f %% of the '
                               'intensity): is the cell right?' % (minCount, 100.0 * minIntensity))
-    answer['lines'] = _report(answer, plane, tilt)
+    if answer['ok']:
+        found = answer['scatteringPlane']
+        answer['message'] += ('; scattering plane (%s), (%s)' % (hklText(found[0]), hklText(found[1])) if found else
+                              '; the horizontal plane is not one of low indices')
+    answer['lines'] = _report(answer, plane, tilt, projection)
     return answer
 
 
-def _report(answer, plane, tilt):
+def _report(answer, plane, tilt, projection=None):
     lines = ['%s: %s' % ('aligned in the plane of (%s) and (%s)' % tuple(' '.join('%g' % v for v in p) for p in plane)
                          if plane is not None else 'not aligned, from the cell alone', answer['message'])]
     if answer['runnerUp'] is not None:
@@ -437,6 +564,15 @@ def _report(answer, plane, tilt):
         lines.append('the indexed reflections lie along one line: the turn about it is that of the plane, not of the data'
                      if plane is not None else 'the indexed reflections lie along one line')
     lines.append('setting               : ' + answer['setting'])
+    found = answer['scatteringPlane']
+    if answer['ok']:                                # a refused orientation names no plane
+        lines.append('scattering plane      : ' + ('(%s) and (%s), %.2f deg from the horizontal'
+                                                   % (hklText(found[0]), hklText(found[1]), found[2]) if found else
+                                                   'not one of low indices (no zone axis [u v w] up to 3 within %g deg '
+                                                   'of the vertical)' % tilt))
+    if answer['ok'] and projection is not None and answer['projectionTilt'] > tilt:
+        lines.append('p1 and p2             : (%s) and (%s) are %.1f deg from the horizontal, not the scattering plane'
+                     % (hklText(projection[0]), hklText(projection[1]), answer['projectionTilt']))
     if answer['unindexed']:
         lines.append('strong peaks not indexed: ' + ';  '.join('|Q| %.3f (strongest no. %d)' % (u['length'], u['rank'])
                                                              for u in answer['unindexed']))

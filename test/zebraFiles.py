@@ -81,7 +81,7 @@ def test_the_header_of_a_scan_is_listed(tmp_path):
         'entry1__sample__temperature': np.array([1.5, np.nan, 1.7, 1.6]), 'entry1__sample__magnetic_field': np.array([2.5])})
     assert 'error' not in entry and entry['remark'] == ''
     assert (entry['numor'], entry['year'], entry['mode'], entry['axis'], entry['frames']) == (21, 2026, 'nb', 'omega', 8)
-    assert (entry['title'], entry['sampleName'], entry['startTime']) == ('a title', 'crystal', '2026-05-26 15:46:53')
+    assert (entry['title'], entry['sampleName'], entry['startTime']) == ('a title', 'crystal', '2000-01-01 12:00:00')
     for key, value in dict(wavelength=1.178, distance=561.0, twoThetaPosition=24.5, nu=-13.25, temperature=1.6, magneticField=2.5,
                            axisFrom=10.0, axisTo=13.5, axisStep=0.5, a3Step=0.5, monitor=1000.0).items():
         assert abs(entry[key] - value) < 1e-5, key

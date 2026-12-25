@@ -333,7 +333,10 @@ def test_every_method_is_right_within_its_error_with_poisson_noise():
 
 def test_the_regions_are_the_ones_a_slow_loop_over_the_scan_selects():
     """Box and ellipsoid on the real counts, against sums written out pixel by
-    pixel from DataFile's own Q, twoTheta and pixel positions."""
+    pixel from DataFile's own Q, twoTheta and pixel positions. The region is
+    tested, not the background: the background of the detector is off
+    (detectorBackground=False), since the slow loop sums the raw counts and a
+    map that varies from pixel to pixel moves the ellipsoid."""
     df = scan()
     if df is None:
         return skip()
@@ -370,7 +373,8 @@ def test_the_regions_are_the_ones_a_slow_loop_over_the_scan_selects():
         nOutside += int(ring.sum())
     slow = total - inside * outside / nOutside
     fast = Integration.integrate([df], np.eye(3), [q0], method='ellipsoid', radial=radii[0],
-                                 transverse=radii[1], vertical=radii[2], shell=shell)[0]
+                                 transverse=radii[1], vertical=radii[2], shell=shell, detectorBackground=False,
+                                 search=False)[0]
     print('    ellipsoid: slow loop %.6g (%d pixel-steps), integrate %.6g (%d)'
           % (slow, nInside, fast['intensity'], fast['count']))
     assert fast['count'] == nInside
@@ -391,7 +395,7 @@ def test_the_regions_are_the_ones_a_slow_loop_over_the_scan_selects():
         variance += weight[i] ** 2 * (window / scale ** 2)[usable].sum()
         used += int(usable.sum())
     fast = Integration.integrate([df], np.eye(3), [q0], method='box', background=0, a3Width=halfA3,
-                                 twoThetaWidth=halfTwoTheta, zWidth=halfZ)[0]
+                                 twoThetaWidth=halfTwoTheta, zWidth=halfZ, detectorBackground=False, search=False)[0]
     print('    box:       slow loop %.6g (%d pixel-steps), integrate %.6g (%d)'
           % (slow, used, fast['intensity'], fast['count']))
     assert fast['count'] == used
@@ -456,6 +460,209 @@ def test_flags():
         df.Ki = original
 
 
+@pytest.mark.parametrize('method', METHODS)
+def test_a_clean_spot_whose_region_reaches_masked_columns_four_and_a_half_sigma_away_lost_nothing(method):
+    # the masked share is that of the spot, not of the pixel-steps of the region
+    df = scan()
+    if df is None:
+        return skip()
+    centre = qAt(df, 95.0, 80.0, 0.5)
+    put(df, synthetic(df, [(centre, 0.012, 0.3)], flat=3.0e-5))
+    df.mask = _cache['mask'].copy()
+    free = Integration.integrate([df], np.eye(3), [centre], method=method)[0]
+    edge = Integration.predictReflection(df, np.eye(3), qAt(df, 95.0, 80.0 + np.rad2deg(4.5 * 0.012 / float(df.Ki)), 0.5))
+    first = int(np.ceil(edge['column']))
+    assert free['masked'] == 0.0 and first < free['region']['columns'][1], (first, free['region'])
+    mask = _cache['mask'].copy()
+    mask[:, :, first:] = True
+    df.mask = mask
+    result = Integration.integrate([df], np.eye(3), [centre], method=method)[0]
+    df.mask = _cache['mask'].copy()
+    assert result['masked'] < Integration.MASKED_LIMIT and 'masked' not in Integration.flags(result), (method, result['masked'])
+    assert abs(result['intensity'] - free['intensity']) < 0.01 * free['intensity'], (method, result['intensity'] / free['intensity'])
+
+
+@pytest.mark.parametrize('method', METHODS)
+def test_a_reflection_beside_a_strong_one_just_outside_its_peak_region_does_not_take_its_intensity(method):
+    # the simulation's absent reflection 6.3 spot rms from a strong one: the ellipsoid took 45 % of it
+    df = scan()
+    if df is None:
+        return skip()
+    strong = qAt(df, 95.0, 80.0, 0.5)
+    radial = np.array([strong[0], strong[1], 0.0]) / np.hypot(strong[0], strong[1])
+    absent = strong - 1.05 * Integration.RADIAL * radial
+    put(df, synthetic(df, [(strong, 0.010, 0.3)], flat=3.0e-5))
+    df.mask = _cache['mask'].copy()
+    results = Integration.integrate([df], np.eye(3), [absent, strong], method=method)
+    there, it = [r for r in results if np.allclose(r['hkl'], absent)][0], [r for r in results if np.allclose(r['hkl'], strong)][0]
+    assert abs(there['intensity']) < 0.01 * it['intensity'] or there['neighbour'] is not None, \
+        (method, there['intensity'] / it['intensity'], Integration.flags(there))
+
+
+def absentBesideStrong(**kwargs):
+    """The probe case: an absent reflection 1.05 radial radii from a strong one along its radial direction, with the box."""
+    df = scan()
+    if df is None:
+        return None
+    strong = qAt(df, 95.0, 80.0, 0.5)
+    radial = np.array([strong[0], strong[1], 0.0]) / np.hypot(strong[0], strong[1])
+    absent = strong - 1.05 * Integration.RADIAL * radial
+    put(df, synthetic(df, [(strong, 0.010, 0.3)], flat=3.0e-5))
+    results = Integration.integrate([df], np.eye(3), [absent, strong], method='box', **kwargs)
+    there, it = [r for r in results if np.allclose(r['hkl'], absent)][0], [r for r in results if np.allclose(r['hkl'], strong)][0]
+    return df, absent, there, it
+
+
+def test_the_box_of_a_reflection_beside_a_strong_one_gives_it_back_what_lies_nearer_it_and_says_its_own_share_there():
+    # the strong one's share on the absent one's side of the plane half-way between them is
+    # Phi(-3.15), 0.08 %: the box kept a third of it
+    case = absentBesideStrong()
+    if case is None:
+        return skip()
+    _df, _absent, there, it = case
+    assert abs(there['intensity']) < 0.01 * it['intensity'], there['intensity'] / it['intensity']
+    assert 0.0 < there['trimmed'] < 0.5 and it['trimmed'] < 0.5, (there['trimmed'], it['trimmed'])
+    assert there['masked'] < Integration.MASKED_LIMIT, there['masked']
+
+
+def test_the_rocking_curve_of_a_trimmed_box_is_what_the_box_summed():
+    case = absentBesideStrong(search=False)
+    if case is None:
+        return skip()
+    df, absent, there, it = case
+    # the strong one is no reflection of the lattice: it is a neighbour as one asked with it (others), as the Integrate
+    # tab passes its list
+    a3, profile, sigma, window = Integration.rockingCurve(df, np.eye(3), absent, details=True, trim=True, others=[it['hkl']])
+    assert there['trimmed'] > 0.0
+    assert np.array_equal(np.asarray(there['curve']['used']), window['used'])
+    np.testing.assert_allclose(np.asarray(there['curve']['y'], dtype=float), profile, rtol=1e-12, atol=1e-12 * np.abs(profile).max())
+
+
+def besideStrong(method, apart, weak=0.01, strong=0.5, rms=0.015):
+    """A weak blob and one 50 times stronger `apart` (1/AA) from it along its radial direction, both `rms` 1/AA, integrated
+    with `method`: the stronger one's share on the weak one's side of the plane half-way between them is
+    Phi(-apart / (2 rms)). Apart more than RADIAL: the stronger one's centre is outside the weak one's peak region.
+    Returns the two results, the file and the stronger blob."""
+    df = scan()
+    if df is None:
+        return None
+    there = qAt(df, 95.0, 80.0, 0.5)
+    radial = np.array([there[0], there[1], 0.0]) / np.hypot(there[0], there[1])
+    here = there - apart * radial
+    put(df, synthetic(df, [(here, rms, weak), (there, rms, strong)], flat=3.0e-5))
+    results = Integration.integrate([df], np.eye(3), [here, there], method=method)
+    return ([r for r in results if np.allclose(r['hkl'], here)][0], [r for r in results if np.allclose(r['hkl'], there)][0],
+            df, (there, rms, strong))
+
+
+def keptBox(df, result, blob, other):
+    """Forward model: the share of `blob` (q0, rms, total) in the peak window of a box result (its steps within the A3 half
+    width of its centre, its rows and columns), less the pixel-steps that lie in the window of `other` (a 'nearby' entry:
+    a3, gamma, height; of the same half widths) and nearer that one, in the metric of the half widths, from the counts
+    it alone gives, per efficiency and monitor, on the unmasked pixel-steps."""
+    base = synthetic(df, [], flat=1.0)
+    alone = np.where(base > 0, synthetic(df, [blob]) / np.where(base > 0, base, 1.0), 0.0)
+    alone[np.asarray(df.mask, dtype=bool).reshape(alone.shape)] = 0.0
+    geo = Integration._geometry(df)
+    (a3, gamma, height), halves = result['region']['centre'], np.array(result['region']['halves'])
+    rows, columns = result['region']['rows'], result['region']['columns']
+    own = [(np.asarray(df.A3, dtype=float) - a3)[:, None, None], (geo['angle'][columns[0]:columns[1]] - gamma)[None, None, :],
+           (geo['height'][rows[0]:rows[1]] - height)[None, :, None]]
+    theirs = [own[0] - (other['a3'] - a3), own[1] - (other['gamma'] - gamma), own[2] - (other['height'] - height)]
+    inside = (np.abs(theirs[0]) <= halves[0]) & (np.abs(theirs[1]) <= halves[1]) & (np.abs(theirs[2]) <= halves[2])
+    nearer = sum((t / h) ** 2 for t, h in zip(theirs, halves)) < sum((o / h) ** 2 for o, h in zip(own, halves))
+    keep = np.broadcast_to(np.abs(own[0]) <= halves[0], inside.shape) & ~(inside & nearer)
+    return float(alone[:, rows[0]:rows[1], columns[0]:columns[1]][keep].sum() / alone.sum())
+
+
+def inWindow(df, result, blob):
+    """Forward model: the share of `blob` (q0, rms, total) in the peak window of a result of the box family (its steps
+    within the A3 half width of its line's origin, its rows and columns), from the counts it alone gives, per efficiency
+    and monitor, on the unmasked pixel-steps."""
+    base = synthetic(df, [], flat=1.0)
+    alone = np.where(base > 0, synthetic(df, [blob]) / np.where(base > 0, base, 1.0), 0.0)
+    alone[np.asarray(df.mask, dtype=bool).reshape(alone.shape)] = 0.0
+    a3 = np.asarray(df.A3, dtype=float)
+    centre = result.get('lineOrigin', result['region']['centre'][0])
+    half = result.get('window') or result['region']['halves'][0]
+    rows, columns = result['region']['rows'], result['region']['columns']
+    return float(alone[np.abs(a3 - centre) <= half][:, rows[0]:rows[1], columns[0]:columns[1]].sum() / alone.sum())
+
+
+@pytest.mark.parametrize('method', METHODS)
+def test_a_weak_reflection_with_half_a_percent_of_a_neighbour_fifty_times_stronger_in_its_peak_is_flagged_neighbour(method):
+    # 0.5 % of the stronger one beyond the half-way plane is a quarter of the weak one: more
+    # than its sigma. The box family's windows take in more of it than the half-way plane leaves
+    pair = besideStrong(method, 2.0 * 2.576 * 0.015)
+    if pair is None:
+        return skip()
+    weak, strong = pair[:2]
+    assert weak['neighbour'] is not None and np.allclose(weak['neighbour'], strong['hkl']), \
+        (method, weak['neighbour'], weak.get('trimmed'), weak['intensity'] / strong['intensity'])
+
+
+@pytest.mark.parametrize('method', METHODS)
+def test_a_weak_reflection_with_a_hundredth_of_a_percent_of_a_neighbour_fifty_times_stronger_beside_it_is_not(method):
+    # 4.0 widths to the half-way plane, not 3.72, where what adaptive's window keeps of the stronger one was sigma
+    # itself, 1.02, nor 3.82, where profile and intArea kept 0.767 and 0.763 of it, at the edge of x1.3
+    pair = besideStrong(method, 2.0 * 4.0 * 0.015)
+    if pair is None:
+        return skip()
+    weak, strong, df, blob = pair
+    # 3.2e-5 of the stronger one beyond the half-way plane is a sixth of a percent of the weak one: below its sigma only
+    # while I/sigma is below 600; the bound stays, since it comes from the rule
+    assert 5.0 < weak['intensity'] / weak['sigma'] < 150.0, (method, weak['intensity'] / weak['sigma'])
+    if method in ('ellipsoid', 'box'):
+        # these give the neighbour's side away: what is left of it is below sigma
+        assert weak['neighbour'] is None and abs(weak['intensity'] / strong['intensity'] - 0.02) < 0.002, \
+            (method, weak['neighbour'], weak['intensity'] / strong['intensity'], weak.get('trimmed'))
+    else:
+        # profile, intArea and adaptive keep their whole window: the flag says whether what of the stronger one lies in it
+        # (a forward model of its counts) times its intensity exceeds sigma
+        left = inWindow(df, weak, blob) * strong['intensity']
+        assert abs(np.log(left / weak['sigma'])) > np.log(1.3), (method, left / weak['sigma'])
+        assert (weak['neighbour'] is not None) == (left > weak['sigma']), (method, left / weak['sigma'], weak['neighbour'])
+
+
+def trimmedShare(own, other, rms, n=400000):
+    """Forward model: the share of a round Gaussian spot of `rms` at `own` (in its ellipsoid of the radii, u <= 1) that
+    lies in `other`'s ellipsoid and nearer that one (its u smaller), by drawing from the spot."""
+    radii = np.array(Integration.defaultRadii(), dtype=float)
+    p = np.asarray(own, dtype=float) + rms * np.random.default_rng(3).standard_normal((n, 3))
+    u = ((((p - own) @ Integration._axes(np.asarray(own, dtype=float))) / radii) ** 2).sum(axis=1)
+    t = ((((p - other) @ Integration._axes(np.asarray(other, dtype=float))) / radii) ** 2).sum(axis=1)
+    return float(((u <= 1.0) & (t <= 1.0) & (t < u)).sum() / (u <= 1.0).sum())
+
+
+def keptShare(own, other, rms, n=400000):
+    """Forward model: the share of a round Gaussian spot of `rms` at `other` that lies in the peak `own`'s ellipsoid keeps
+    (u <= 1, less what lies in `other`'s ellipsoid and nearer that one), by drawing from the spot."""
+    radii = np.array(Integration.defaultRadii(), dtype=float)
+    p = np.asarray(other, dtype=float) + rms * np.random.default_rng(4).standard_normal((n, 3))
+    u = ((((p - own) @ Integration._axes(np.asarray(own, dtype=float))) / radii) ** 2).sum(axis=1)
+    t = ((((p - other) @ Integration._axes(np.asarray(other, dtype=float))) / radii) ** 2).sum(axis=1)
+    return float(((u <= 1.0) & ~((t <= 1.0) & (t < u))).sum() / n)
+
+
+def test_an_ellipsoid_beside_another_one_radius_away_gives_away_the_share_of_its_measured_spot_and_is_flagged_trimmed():
+    # 'trimmed' is treated as masked: the share of the spot as measured (the file's spot
+    # covariance, from the strong whole spot here), not of the Gaussian of the radii, three times wider; a flag above
+    # MASKED_LIMIT, with the consequences of masked
+    df = scan()
+    if df is None:
+        return skip()
+    a = qAt(df, 95.0, 80.0, 0.5)
+    radial = np.array([a[0], a[1], 0.0]) / np.hypot(a[0], a[1])
+    b, lone, rms = a + Integration.RADIAL * radial, qAt(df, 100.0, 60.0, -1.0), 0.02
+    put(df, synthetic(df, [(a, rms, 0.3), (b, rms, 0.3), (lone, rms, 0.3)], flat=3.0e-5))
+    results = Integration.integrate([df], np.eye(3), [a, b, lone], method='ellipsoid')
+    r = [r for r in results if np.allclose(r['hkl'], a)][0]
+    forward = trimmedShare(a, b, rms)
+    assert forward > 2.0 * Integration.MASKED_LIMIT, forward
+    assert 'trimmed' in Integration.flags(r) and abs(r['trimmed'] / forward - 1.0) < 0.2, (r['trimmed'], forward)
+    assert r not in Integration._measured([r], True), Integration.flags(r)
+
+
 def test_a_neighbouring_reflection_is_named():
     df = scan()
     if df is None:
@@ -484,9 +691,16 @@ def test_a_neighbouring_reflection_is_named():
                 assert result['neighbour'] is None and result['narrowed'] == expected, (method, spacing, result['neighbour'])
             else:
                 assert (result['neighbour'] is not None) == expected
-    # two requested reflections that are not lattice points see each other
-    pair = Integration.integrate([df], np.eye(3), [q0, q0 + 0.03 * radial], method='ellipsoid')
-    assert pair[0]['neighbour'] is not None and pair[1]['neighbour'] is not None
+    # two requested reflections that are not lattice points see each other by what of the other lies in the peak each keeps,
+    # times its intensity, against sigma (the mass rule; on an empty file they were 'neighbour' by the centre rule only,
+    # and by the mass rule an empty neighbour is none)
+    b, rms = q0 + 0.03 * radial, 0.02
+    put(df, synthetic(df, [(q0, rms, 0.3), (b, rms, 0.3)], flat=3.0e-5))
+    pair = Integration.integrate([df], np.eye(3), [q0, b], method='ellipsoid')
+    for r, s, own, other in ((pair[0], pair[1], q0, b), (pair[1], pair[0], b, q0)):
+        left = keptShare(own, other, rms) * max(s['intensity'], 0.0)
+        assert abs(np.log(left / r['sigma'])) > np.log(1.3), left / r['sigma']
+        assert (r['neighbour'] is not None) == (left > r['sigma']), (r['neighbour'], left / r['sigma'])
 
 
 def test_merge_is_the_weighted_mean_and_leaves_out_cut_measurements():
@@ -572,7 +786,10 @@ def test_the_rocking_curve_sums_to_the_intensity_of_the_box():
         above = profile - window['used'] * (level + slope * x)
         total = float(np.sum((window['weight'] * above)[peak]))
         assert abs(total - box['intensity']) < 1e-9 * abs(box['intensity'])
-        assert abs(level - box['background']) < 1e-9 * abs(box['background'])
+        # the box's background is the level of its line at its own origin, the peak the search found (lineOrigin), and
+        # the line here has its origin at the predicted A3: read at the box's origin (a trace gave 0.003 and
+        # 0.005 degrees apart, the levels then 2e-7 apart, and equal to 1e-16 read there)
+        assert abs(level + slope * (box['lineOrigin'] - window['a3']) - box['background']) < 1e-9 * abs(box['background'])
         # the steps of this scan are nearly equal, so it is the sum times the step
         step = np.deg2rad(np.mean(np.abs(np.diff(a3))))
         assert abs(step * above[peak].sum() - box['intensity']) < 1e-3 * abs(box['intensity'])
@@ -607,15 +824,40 @@ def test_flags_and_the_text_table():
     handle = io.StringIO()
     assert Integration.writeTable(handle, rows) == 4
     lines = handle.getvalue().splitlines()
-    assert lines[0] == '# h k l F2 sigma(F2) I sigma(I) A3 gamma nu flags' and len(lines) == 5
-    assert lines[1].split() == ['1', '1', '0', '1.75', '0.125', '3.5', '0.25', '12.5', '30', '-1.5', '-']
+    # the box can trim: its column trimmed is there, 0 where nothing was
+    assert lines[0] == '# h k l F2 sigma(F2) I sigma(I) A3 gamma nu trimmed flags' and len(lines) == 5
+    assert lines[1].split() == ['1', '1', '0', '1.75', '0.125', '3.5', '0.25', '12.5', '30', '-1.5', '0', '-']
     assert lines[2].split()[:3] == ['0', '0', '6'] and lines[2].split()[-1] == 'edgeA3,masked,onRing'
     assert lines[3].split()[:3] == ['0.3333', '0.3333', '2.0000'] and lines[3].split()[-1] == 'neighbour,badFit'
-    assert lines[4].split()[7:] == ['nan', 'nan', 'nan', 'incomplete']
-    assert all(len(line.split()) == 11 for line in lines[1:])
+    assert lines[4].split()[7:] == ['nan', 'nan', 'nan', '0', 'incomplete']
+    assert all(len(line.split()) == 12 for line in lines[1:])
     handle = io.StringIO()
     assert Integration.writeTable(handle, rows, skipFlagged=True) == 1
     assert len(handle.getvalue().splitlines()) == 2
+
+
+@pytest.mark.parametrize('method', METHODS)
+def test_the_text_table_has_the_column_trimmed_where_the_method_can_trim_whatever_was_trimmed(method):
+    """The column trimmed neither appears nor vanishes with the data. It is there for the methods that give pixel-steps
+    away (ellipsoid and box on DMC), 0 where nothing was given, the share where some was, and not there for profile,
+    intArea and adaptive; the same for the rows of merge, which carry the largest share of the files they used."""
+    import io
+    trims = method in ('ellipsoid', 'box')
+    for given in (None, 0.0, 0.015):
+        rows = [exported(method=method, file=name, trimmed=given) for name in ('a', 'b')]
+        if given is not None:
+            rows[0]['trimmed'] = 0.5 * given
+        for table in (rows, Integration.merge(rows)):
+            handle = io.StringIO()
+            assert Integration.writeTable(handle, table) == len(table)
+            lines = handle.getvalue().splitlines()
+            assert lines[0] == '# h k l F2 sigma(F2) I sigma(I) A3 gamma nu %sflags' % ('trimmed ' if trims else ''), \
+                (method, given, lines[0])
+            if trims:
+                written = [float(line.split()[-2]) for line in lines[1:]]
+                assert written == [round(r.get('trimmed') or 0.0, 6) for r in table] and written[-1] == (given or 0.0), \
+                    (method, given, written)
+            assert all(len(line.split()) == (12 if trims else 11) for line in lines[1:]), lines
 
 
 def test_the_int_file_is_laid_out_as_the_files_fullprof_has_read():
@@ -660,7 +902,7 @@ def test_the_int_file_is_laid_out_as_the_files_fullprof_has_read():
     assert handle.getvalue().splitlines()[5].startswith('   1   1  -1    1')
     # otherwise it is G with the number 2, and -k is listed as a second vector.
     # That is what FullProf itself does with it: run on such a file it places
-    # "h k l 2" at |G - k| (eval_fullprof_int.py).
+    # "h k l 2" at |G - k| (checked with FullProf).
     third = [exported(hkl=[4.0 / 3.0, 1.0 / 3.0, 0.0]), exported(hkl=[2.0 / 3.0, -1.0 / 3.0, 0.0]),
              exported(hkl=[1.0, 1.0, 0.25])]
     handle = io.StringIO()
@@ -822,6 +1064,66 @@ def test_a_scan_through_360_degrees_is_one_continuous_scan():
     assert abs(plain['intensity'] / expected - 1.0) < 0.01
     assert abs(through['intensity'] / plain['intensity'] - 1.0) < 1e-6, (through['intensity'], plain['intensity'])
     assert not through['edgeA3']
+
+
+class Masked(object):
+    """A DataFile with one frame masked, as the loader masks a frame whose angle is off the scan; wrong=True also stores
+    that frame's A3 as the start of the scan, a number stores that A3."""
+
+    def __init__(self, df, bad, wrong):
+        self._df, self._bad, self._wrong = df, bad, wrong
+
+    def __getattr__(self, name):
+        return getattr(self._df, name)
+
+    @property
+    def A3(self):
+        a3 = np.array(self._df.A3, dtype=float)
+        if self._wrong is True:
+            a3[self._bad] = a3[0]
+        elif self._wrong is not False:
+            a3[self._bad] = float(self._wrong)
+        return a3
+
+    @property
+    def frameMask(self):
+        frames = np.zeros(len(np.asarray(self._df.A3).reshape(-1)), dtype=bool)
+        frames[self._bad] = True
+        return frames
+
+    @property
+    def mask(self):
+        mask = np.array(self._df.mask)
+        mask[self._bad] = True
+        return mask
+
+
+def test_a_masked_frame_whose_A3_is_out_of_sequence_takes_the_A3_it_should_have():
+    """The step and the weight of each frame came from the A3 of every frame, masked or not, so that one frame stored
+    with the angle of the start of the scan made the step and the weights beside it wrong. It now takes the A3 the
+    other frames say it should have, with a warning that names it, and the scan integrates as the same scan with that
+    A3 stored, which is the true one within the jitter of the steps."""
+    df = scan()
+    if df is None:
+        return skip()
+    a3 = np.asarray(df.A3, dtype=float)
+    bad = len(a3) // 2
+    blob = (qAt(df, a3[bad], 80.0, 0.5), 0.010, 0.3)
+    put(df, synthetic(df, [blob], flat=0.2))
+    wrong = Masked(df, bad, True)
+    geo = Integration._geometry(wrong)
+    step = float(np.median(np.abs(np.diff(a3))))
+    assert abs(geo['step'] - step) < 1e-9 and abs(geo['a3'][bad] - a3[bad]) < 0.05 * step, (geo['step'], step, geo['a3'][bad])
+    right = Masked(df, bad, float(geo['a3'][bad]))
+    want = Integration._geometry(right)
+    assert np.allclose(geo['a3'], want['a3'], rtol=0, atol=1e-12) \
+        and np.allclose(geo['weight'], want['weight'], rtol=0, atol=1e-15)
+    for method in ('box', 'profile'):
+        with pytest.warns(UserWarning, match='frame %d .*out of sequence' % bad):
+            got = Integration.integrate([wrong], np.eye(3), [blob[0]], method=method)[0]
+        ref = Integration.integrate([right], np.eye(3), [blob[0]], method=method)[0]
+        assert np.isclose(got['intensity'], ref['intensity'], rtol=1e-9) and np.isclose(got['sigma'], ref['sigma'], rtol=1e-9), \
+            (method, got['intensity'], ref['intensity'], got['sigma'], ref['sigma'])
 
 
 class Part(object):
@@ -1067,12 +1369,36 @@ def test_two_reflections_close_together_are_kept_apart():
         for method in ('box', 'profile', 'intArea', 'adaptive'):
             apart = Integration.integrate([df], np.eye(3), [q0, q1], method=method)
             together = Integration.integrate([df], np.eye(3), [q0, q1], method=method, narrow=False)
-            for found, mixed, expected in zip(apart, together, truth):
-                assert found['narrowed'] and found['neighbour'] is None and mixed['neighbour'] is not None, method
+            blobs = [(q1, 0.008, totals[1]), (q0, 0.008, totals[0])]
+            for found, mixed, expected, partner, blob, other in zip(apart, together, truth, together[::-1], blobs,
+                                                                     apart[::-1]):
+                # narrowed too, 'neighbour' goes by what of the other is in what it keeps, times its intensity, against
+                # sigma: the box gives away the pixel-steps nearer the other, the others sum their whole window
+                if method == 'box':
+                    there = [n for n in found['nearby'] if np.allclose(n['hkl'], other['hkl'], atol=1e-6)][0]
+                    share = keptBox(df, found, blob, there)
+                else:
+                    share = inWindow(df, found, blob)
+                left = share * max(other['intensity'], 0.0)
+                assert found['narrowed'] and abs(np.log(left / found['sigma'])) > np.log(1.3), (method,
+                                                                                               left / found['sigma'])
+                assert (found['neighbour'] is not None) == (left > found['sigma']), (method, left / found['sigma'],
+                                                                                    found['neighbour'])
+                if method == 'box':
+                    # the box gives away what lies in the other's window and nearer it; 'neighbour' goes by what of
+                    # the other is in what it keeps, times its intensity, against sigma
+                    there = [n for n in mixed['nearby'] if np.allclose(n['hkl'], partner['hkl'], atol=1e-6)][0]
+                    left = keptBox(df, mixed, blob, there) * max(partner['intensity'], 0.0)
+                    assert abs(np.log(left / mixed['sigma'])) > np.log(1.3), (left / mixed['sigma'], mixed['hkl'])
+                    assert (mixed['neighbour'] is not None) == (left > mixed['sigma']),                         (left / mixed['sigma'], mixed['neighbour'])
+                else:
+                    assert mixed['neighbour'] is not None, method
                 assert abs(found['intensity'] / expected - 1.0) < 0.06 + 4.0 * found['sigma'] / expected,                     (method, found['intensity'], expected, found['sigma'])
-            # without it the weak one carries the strong one: wrong by far more
+            # without it the box's weak one carried the strong one (wrong by far more); now the box gives away what
+            # lies in the strong one's window and nearer it, and is right without narrowing too
             if method == 'box':
-                assert abs(together[1]['intensity'] / truth[1] - 1.0) > 0.5, together[1]['intensity'] / truth[1]
+                assert abs(together[1]['intensity'] / truth[1] - 1.0) < 0.06 + 4.0 * together[1]['sigma'] / truth[1] \
+                    and together[1]['trimmed'] > 0.0, (together[1]['intensity'] / truth[1], together[1]['trimmed'])
     # a half-width set by hand for one reflection is the one used
     wide = Integration.integrate([df], np.eye(3), [q0], method='box')[0]
     narrow = Integration.integrate([df], np.eye(3), [q0], method='box', a3Widths={tuple(q0): 0.4 * wide['a3HalfWidth']})[0]
@@ -1171,7 +1497,7 @@ def test_the_region_of_a_reflection_can_be_looked_at():
     assert Integration.regionImages(df, {'hkl': [1, 0, 0]}) is None
 
 
-def test_a_centre_set_by_hand_is_where_the_region_goes():
+def test_a_centre_set_by_hand_is_where_the_region_goes(monkeypatch):
     """For a reflection the data show elsewhere than predicted. A file whose A3 is shifted by d (twice the
     half-width of the window), integrated with its A3 centre put d further by hand, gives what the unshifted file
     gives at the prediction; an angle and a height given by hand are those of the region."""
@@ -1181,24 +1507,264 @@ def test_a_centre_set_by_hand_is_where_the_region_goes():
     q0 = qAt(df, 95.0, 80.0, 0.5)
     put(df, synthetic(df, [(q0, 0.012, 0.3)], flat=3.0e-5))
     original = np.array(df.A3, dtype=float)
+    seen = []
+    background = Integration._detectorBackground
+
+    def spy(data, windows, *a, **k):
+        seen.append(list(windows))
+        return background(data, windows, *a, **k)
+    monkeypatch.setattr(Integration, '_detectorBackground', spy)
     for method in ('box', 'intArea'):
         plain = Integration.integrate([df], np.eye(3), [q0], method=method)[0]
         d = 2.0 * plain['a3HalfWidth']
         try:
             df.A3 = original + d
             astray = Integration.integrate([df], np.eye(3), [q0], method=method)[0]
+            del seen[:]
             hand = Integration.integrate([df], np.eye(3), [q0], method=method,
                                          centres={tuple(q0): (plain['region']['centre'][0] + d, None, None)})[0]
         finally:
             df.A3 = original
+        # on the windows themselves: every pixel-step of the region put there by hand is left
+        # out of the background of the detector, so that the spot set by hand is not in its own background
+        (s0, s1), (r0, r1), (c0, c1) = hand['region']['steps'], hand['region']['rows'], hand['region']['columns']
+        inside = np.zeros(np.shape(df.counts), dtype=bool)
+        for w0, w1, b0, b1, k0, k1 in seen[0]:
+            inside[w0:w1, b0:b1, k0:k1] = True
+        assert len(seen) == 1 and inside[s0:s1, r0:r1, c0:c1].all(), method
         assert abs(astray['intensity'] / plain['intensity'] - 1.0) > 0.05, method
         assert np.isclose(hand['intensity'], plain['intensity'], rtol=1e-6), (method, hand['intensity'], plain['intensity'])
-        assert np.isclose(hand['sigma'], plain['sigma'], rtol=1e-6), method
+        # the error to 1e-3: the background of the detector leaves out a window round the centre set by hand as well, and
+        # the windows of the other reflections and of the prediction fall on other frames of the shifted file, so the map
+        # rests on other frames (17 frames fewer over the region, exposure 5.72e6 against 6.10e6,
+        # sigma 3.4e-4 off); that the spot set by hand is out of its map is asserted on the windows below
+        assert np.isclose(hand['sigma'], plain['sigma'], rtol=1e-3), method
         assert hand['centreByHand'] and not plain['centreByHand'] and not astray['centreByHand']
     a0, g0, z0 = plain['region']['centre']
     given = Integration.integrate([df], np.eye(3), [q0], method='box', centres={tuple(q0): (None, 80.3, z0 + 0.004)})[0]
-    assert np.allclose(given['region']['centre'], (a0, np.deg2rad(80.3), z0 + 0.004), rtol=0, atol=1e-12)
+    # an axis not given keeps the predicted value (None for a part keeps the predicted one): A3 95.0 of the forward model,
+    # not where the search found the peak
+    assert np.allclose(given['region']['centre'], (95.0, np.deg2rad(80.3), z0 + 0.004), rtol=0, atol=1e-12)
     # the same centre in every file
     twice = Integration.integrate([df, df], np.eye(3), [q0], method='box', stitch=False,
                                   centres={tuple(q0): (None, 80.3, z0 + 0.004)})
     assert len(twice) == 2 and all(r['region']['centre'] == given['region']['centre'] for r in twice)
+
+
+
+def test_the_chi2_of_a_profile_fit_is_divided_by_its_own_degrees_of_freedom():
+    """A known bug, also found on DMC and fixed here for ZEBRA: _profile divided chi2 by len(x) - 5 also for the flat
+    fit, which has four free parameters. On a rocking curve symmetric about the window centre the free slope comes out
+    zero, so the flat fit and the free one leave the same residuals, and by hand chi2 flat / chi2 free = (N - 5) /
+    (N - 4)."""
+    import types
+    n, step, centre = 15, 0.1, 40.0
+    x = (np.arange(n) - (n - 1) // 2) * step
+    # a Gaussian on a level, and a ripple symmetric about the centre that no Gaussian on a line follows
+    y = 60.0 * np.exp(-0.5 * (x / 0.15) ** 2) / (0.15 * np.sqrt(2.0 * np.pi)) + 20.0 + 3.0 * np.cos(np.pi * x / 0.4)
+    cut = types.SimpleNamespace(y=y.reshape(n, 1, 1), variance=y.reshape(n, 1, 1).copy(),
+                                good=np.ones((n, 1, 1), dtype=bool), unit=1.0, a3=centre + x,
+                                weight=np.full(n, np.deg2rad(step)),
+                                fixed=np.zeros((n, 1, 1)), mapVariance=lambda weights: 0.0)   # a cut without the background of the detector
+    free = Integration._profile(cut, centre, 0.35, step, 1e9)
+    flat = Integration._profile(cut, centre, 0.35, step, 1e9, flat=True)
+    assert np.isfinite(free['chi2']) and abs(free['slope']) < 1e-6 * free['background'], free
+    assert abs(flat['chi2'] / free['chi2'] - (n - 5.0) / (n - 4.0)) < 1e-6, (flat['chi2'], free['chi2'])
+
+
+# --- close pairs in the window methods (DMC): each spot found at its own place, and the window not drawn in below the spot
+
+#: the flags that drop a row or warn: a number far off has one of them
+DROPPING = ('edgeA3', 'edgeDetector', 'masked', 'neighbour', 'incomplete', 'badFit', 'trimmed')
+
+
+def lorentzOf(df, q):
+    """L of the beam of a Q on the Ewald sphere, from |Q| and its height alone: sin nu = Q_z / k, cos 2theta = cos gamma
+    cos nu."""
+    k = float(df.Ki)
+    nu = np.arcsin(q[2] / k)
+    gamma = np.arccos((1.0 - float(q @ q) / (2.0 * k * k)) / np.cos(nu))
+    return trueLorentz(np.degrees(gamma), np.degrees(nu))
+
+
+def closePair(df, second, totals, sigma=0.010):
+    """Counts without noise of a round spot of rms `sigma` (1/AA) at A3 95, gamma 80, nu 0.5, another at its Q plus
+    `second` (1/AA radial, transverse, vertical), of `totals`, and three lone spots of the first total far from them; the
+    hkl (Q: the UB is the identity) of the two and of the lone ones, and S L / k of the two."""
+    k = float(df.Ki)
+    q0 = qAt(df, 95.0, 80.0, 0.5)
+    q1 = q0 + frame(q0).T @ np.asarray(second, dtype=float)
+    lone = [qAt(df, a3, gamma, nu) for a3, gamma, nu in ((60.0, 40.0, 0.0), (100.0, 60.0, -1.0), (250.0, 60.0, 0.0))]
+    put(df, synthetic(df, [(q0, sigma, totals[0]), (q1, sigma, totals[1])] + [(q, sigma, totals[0]) for q in lone],
+                      flat=3.0e-5))
+    return [q0, q1] + lone, [t * lorentzOf(df, q) / k for q, t in zip((q0, q1), totals)]
+
+
+def test_two_equal_spots_three_widths_apart_along_A3_are_each_found_at_their_own_spot_and_right_or_flagged():
+    """Two equal spots 3 rms apart along A3: the search averaged them into one centre between them, and the window drawn in
+    to 0.45 of the distance put each spot into its own background end. Each search now counts only the pixel-steps nearer
+    its own prediction, and the window is no narrower than the spot. Forward model: each spot at its prediction (a centre
+    found within half a spot rms along A3) and S L / k (3 sigma or 5 %), or a flag that drops or warns."""
+    df = scan()
+    if df is None:
+        return skip()
+    hkls, truth = closePair(df, (0.0, 0.030, 0.0), (0.05, 0.05))
+    rms = np.degrees(0.010 / np.hypot(hkls[0][0], hkls[0][1]))        # the spot rms along A3, degrees
+    for method in ('box', 'profile', 'intArea', 'adaptive'):
+        results = Integration.integrate([df], np.eye(3), hkls, method=method)
+        for hkl, true in zip(hkls[:2], truth):
+            r = [r for r in results if np.allclose(r['hkl'], hkl)][0]
+            if r.get('centreFrom') == 'found':
+                assert abs(r['shift'][0]) < 0.5 * rms, (method, r['shift'], rms)
+            right = abs(r['intensity'] - true) < max(3.0 * r['sigma'], 0.05 * true)
+            assert right or set(Integration.flags(r)) & set(DROPPING), (
+                method, r['intensity'] / true, r['sigma'] / true, Integration.flags(r))
+
+
+def test_a_strong_spot_with_a_weaker_one_two_widths_above_is_right_or_flagged_and_the_weaker_one_right_or_a_neighbour():
+    """A strong spot with one of 1/10 or 1/50 of it 2 rms above (4 rows on ZEBRA's baseline): the window drawn in to the
+    floor of 2 rows cut the strong one, and the weak one held its tail with no 'neighbour'. Forward model: S L / k of
+    each; the strong one within 5 % or flagged, the weak one within 3 sigma or 'neighbour'."""
+    df = scan()
+    if df is None:
+        return skip()
+    for ratio in (10.0, 50.0):
+        hkls, truth = closePair(df, (0.0, 0.0, 0.020), (0.05, 0.05 / ratio))
+        for method in ('box', 'profile', 'intArea', 'adaptive'):
+            results = Integration.integrate([df], np.eye(3), hkls, method=method)
+            main, partner = ([r for r in results if np.allclose(r['hkl'], h)][0] for h in hkls[:2])
+            assert abs(main['intensity'] / truth[0] - 1.0) < 0.05 or set(Integration.flags(main)) & set(DROPPING), (
+                ratio, method, main['intensity'] / truth[0], Integration.flags(main))
+            assert (abs(partner['intensity'] - truth[1]) < 3.0 * partner['sigma']
+                    or 'neighbour' in Integration.flags(partner)), (
+                ratio, method, partner['intensity'] / truth[1], partner['sigma'] / truth[1], Integration.flags(partner))
+
+
+def test_a_medium_spot_three_widths_from_an_equal_one_on_the_detector_is_right_or_flagged():
+    """Two equal medium spots 3 rms apart radially, with strong spots of the same shape elsewhere in the file: the window
+    of the medium one was drawn in to 0.45 of the offset, below the spot, because only a strong spot had a shape to hold
+    it (grid: 0.80 to 0.37 of the truth, unflagged). Forward model: S L / k, within 3 sigma or 5 %, or a flag that drops
+    or warns (wideSpot, which only says the window is narrower than the spot, does not count)."""
+    df = scan()
+    if df is None:
+        return skip()
+    k = float(df.Ki)
+    q0 = qAt(df, 95.0, 80.0, 0.5)
+    q1 = q0 + frame(q0).T @ np.array([0.030, 0.0, 0.0])
+    lone = [qAt(df, a3, gamma, nu) for a3, gamma, nu in ((60.0, 40.0, 0.0), (100.0, 60.0, -1.0), (250.0, 60.0, 0.0))]
+    medium = 0.0015
+    put(df, synthetic(df, [(q0, 0.010, medium), (q1, 0.010, medium)] + [(q, 0.010, 0.05) for q in lone], flat=3.0e-5))
+    truth = medium * lorentzOf(df, q0) / k
+    for method in ('box', 'profile', 'intArea', 'adaptive'):
+        results = Integration.integrate([df], np.eye(3), [q0, q1] + lone, method=method)
+        r = [r for r in results if np.allclose(r['hkl'], q0)][0]
+        assert not r['ownStrong'], (method, truth / r['sigma'])   # medium: not strong in the shape step
+        right = abs(r['intensity'] - truth) < max(3.0 * r['sigma'], 0.05 * truth)
+        assert right or set(Integration.flags(r)) & set(DROPPING), (
+            method, r['intensity'] / truth, r['sigma'] / truth, Integration.flags(r))
+
+
+#: held positions: three strong spots (S of the box family's other tests), two medium and two weak (widths: each test),
+#: all inside the A3 of the tutorial scan (50 to 140 degrees) and at least 0.54 1/AA apart
+HELD_SPOTS = [((60.0, 40.0, 0.0), 0.05), ((95.0, 80.0, 0.5), 0.05), ((66.0, 60.0, 0.0), 0.05),
+              ((130.0, 50.0, 0.0), 0.003), ((82.0, 70.0, 0.5), 0.003),
+              ((128.0, 100.0, 0.0), 0.0006), ((102.0, 45.0, 0.0), 0.0006)]
+
+
+@pytest.mark.parametrize('method', ['box', 'ellipsoid', 'profile', 'intArea', 'adaptive'])
+def test_with_the_UB_turned_a_degree_and_held_positions_every_method_is_right_or_flagged(method):
+    """Broad spots, integrated with a UB turned 1 degree about the vertical and ubPositions: the box and the ellipsoid
+    sat at the off predictions and missed part of the spot, unflagged (grid: box strong 0.934, the ellipsoid 0.92 to
+    0.94). Profile, intArea and adaptive are right here before the change and guard it: right, or flagged. Forward
+    model: S L / k; every result with no flag that drops or warns (heldOffset included) has |pull| below 5, and the
+    strong ones are within 10 %."""
+    df = scan()
+    if df is None:
+        return skip()
+    k = float(df.Ki)
+    qs = [qAt(df, *place) for place, _S in HELD_SPOTS]
+    put(df, synthetic(df, [(q, 0.020, S) for q, (_p, S) in zip(qs, HELD_SPOTS)], flat=3.0e-5))
+    truth = [S * lorentzOf(df, q) / k for q, (_p, S) in zip(qs, HELD_SPOTS)]
+    results = Integration.integrate([df], R3(1.0), qs, method=method, ubPositions=True)
+    missing = [n for n, q in enumerate(qs) if not any(np.allclose(r['hkl'], q) for r in results)]
+    assert not missing, ('premise: every held spot has a result', method, missing)
+    for n, (q, true, (_p, S)) in enumerate(zip(qs, truth, HELD_SPOTS)):
+        r = [r for r in results if np.allclose(r['hkl'], q)][0]
+        if method == 'profile' and abs(r['intensity'] / true - 1.0) < 0.02:
+            # its free fit follows the spot: a right result is not one to drop
+            assert 'heldOffset' not in Integration.flags(r), (n, r['intensity'] / true, r['heldShare'])
+        if set(Integration.flags(r)) & set(DROPPING + ('heldOffset',)) or not np.isfinite(r['intensity']):
+            continue
+        pull = (r['intensity'] - true) / r['sigma']
+        assert abs(pull) < 5.0, (method, n, r['intensity'] / true, pull, Integration.flags(r))
+        if S == 0.05:
+            assert abs(r['intensity'] / true - 1.0) < 0.10, (method, n, r['intensity'] / true, Integration.flags(r))
+
+
+def test_the_held_share_of_a_profile_whose_centre_is_held_is_what_a_gaussian_fitted_that_far_off_holds():
+    """A profile fitted with its centre held at the prediction (centre = found['a3']), the spot d degrees away: the
+    share is that of the spot's Gaussian fitted there. Forward model: the least-squares amplitude of a Gaussian of the
+    spot's width at the prediction fitted to the spot (unit area) d away, on a fine grid of A3."""
+    width = 0.8
+    covariance = np.diag([width ** 2, 4.0, 4.0])
+    toPixels = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]])
+    found = {'method': 'profile', 'region': {'halves': (3.0, 20.0, 20.0)}, 'curve': {}, 'lineOrigin': 50.0, 'a3': 50.0,
+             'centre': 50.0}
+    at = Integration._windowShare(found, covariance, toPixels)
+    x = np.linspace(-10.0, 10.0, 4001)
+
+    def gaussian(c):
+        return np.exp(-0.5 * ((x - c) / width) ** 2)
+    for d in (0.4, 0.8, 1.2):
+        held = Integration._windowShare(found, covariance, toPixels, spotA3=50.0 + d)
+        amplitude = float(gaussian(0.0) @ gaussian(d) / (gaussian(0.0) @ gaussian(0.0)))
+        assert abs(held / at - amplitude) < 1e-3, (d, held / at, amplitude)
+
+
+def test_with_the_UB_turned_a_small_part_of_the_window_and_held_positions_the_box_is_not_flagged_and_right():
+    """Narrow spots (0.006 1/AA) and a UB turned 0.5 degree, held: the strong spots sit off their predictions by more
+    than their width (ubOffset found), but the held window still holds the spot, so the sum is right and nothing is
+    dropped. Forward model: S L / k; every box result has heldShare at least HELD_SHARE and no heldOffset, and the
+    strong ones are within 2 %."""
+    df = scan()
+    if df is None:
+        return skip()
+    k = float(df.Ki)
+    qs = [qAt(df, *place) for place, _S in HELD_SPOTS]
+    put(df, synthetic(df, [(q, 0.006, S) for q, (_p, S) in zip(qs, HELD_SPOTS)], flat=3.0e-5))
+    truth = [S * lorentzOf(df, q) / k for q, (_p, S) in zip(qs, HELD_SPOTS)]
+    results = Integration.integrate([df], R3(0.5), qs, method='box', ubPositions=True)
+    missing = [n for n, q in enumerate(qs) if not any(np.allclose(r['hkl'], q) for r in results)]
+    assert not missing, ('premise: every held spot has a result', 'box', missing)
+    for n, (q, true, (_p, S)) in enumerate(zip(qs, truth, HELD_SPOTS)):
+        r = [r for r in results if np.allclose(r['hkl'], q)][0]
+        assert r['ubOffset'] is not None, (n, r['ubOffset'])                 # the case is a held offset
+        assert r['heldShare'] is not None and r['heldShare'] >= Integration.HELD_SHARE, (n, r['heldShare'])
+        assert not r['heldOffset'], (n, r['heldShare'], Integration.flags(r))
+        if S == 0.05:
+            assert abs(r['intensity'] / true - 1.0) < 0.02, (n, r['intensity'] / true, Integration.flags(r))
+
+
+def test_adaptive_with_no_reflection_located_is_the_box_also_where_the_box_gives_pixel_steps_away():
+    """With no reflection located adaptive is the box as it is; but the box gives away the pixel-steps of its window
+    that lie in another reflection's window and nearer that one, and adaptive summed its own cut without doing so
+    (-1.18e-4 against the box's -1.06e-4). An absent reflection 0.08 1/AA radially from a lattice point, not asked, on a
+    flat background: nothing is located, the box gives pixel-steps away, and adaptive's number, sigma and trimmed are
+    the box's."""
+    df = scan()
+    if df is None:
+        return skip()
+    beside = qAt(df, 95.0, 80.0, 0.5)
+    asked = beside + frame(beside).T @ np.array([0.08, 0.0, 0.0])
+    # a lattice of which the point beside is (1, 0, 0) and no other point is near: b* and c* longer than the sphere is wide
+    across = np.cross(beside, [0.0, 0.0, 1.0])
+    ub = np.column_stack([beside, 30.0 * across / np.linalg.norm(across),
+                          30.0 * np.cross(beside, across) / np.linalg.norm(np.cross(beside, across))])
+    put(df, np.random.default_rng(3).poisson(synthetic(df, [], flat=3.0e-5)).astype(float))
+    hkl = list(np.linalg.solve(ub, asked))
+    box = Integration.integrate([df], ub, [hkl], method='box')[0]
+    adaptive = Integration.integrate([df], ub, [hkl], method='adaptive')[0]
+    assert box['trimmed'] > 0, box['trimmed']                       # the box gave pixel-steps away
+    assert adaptive['intensity'] == box['intensity'] and adaptive['sigma'] == box['sigma'], (
+        adaptive['intensity'], box['intensity'], adaptive['sigma'], box['sigma'])
+    assert adaptive.get('trimmed') == box['trimmed'], (adaptive.get('trimmed'), box['trimmed'])

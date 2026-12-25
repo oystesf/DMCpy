@@ -31,6 +31,8 @@ def problem(UB, cell, placeholder=True):
     if np.abs(l1 / l2 - 1).max() > LENGTH or np.abs(w1 - w2).max() > ANGLE:
         return 'the UB does not belong to the cell (reciprocal lengths {} against {}, angles {} against {})'.format(
             np.round(l1, 4), np.round(l2, 4), np.round(w1, 1), np.round(w2, 1))
+    if np.linalg.det(UB / size) < 0:        # UB^T UB, compared above, is the same for the mirror image
+        return 'the UB is left-handed (det < 0)'
     return ''
 
 

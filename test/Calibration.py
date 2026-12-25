@@ -1,6 +1,6 @@
 """The height of the scattering centre from the bend of powder lines.
 
-Needs a powder file of the tutorial data (dmc2022n001285.hdf, MnS), looked for
+Needs a powder file of the tutorial data (dmc2022n001285.hdf), looked for
 in data/, in the folder named by DMCPY_TEST_DATA and next to the repository;
 skipped without it. The file is used twice: as measured, and as a detector to
 put made-up lines on, whose centre and row spacing are then known.
@@ -86,7 +86,7 @@ def test_a_made_up_powder_gives_back_its_centre_and_its_rows():
 
 
 def test_the_measured_powder():
-    # MnS, July 2022: the centre of the cones 4.5 mm above the middle of the
+    # The tutorial powder files, July 2022: the centre of the cones 4.5 mm above the middle of the
     # detector, and the rows where the 1.6 mm strips put them
     df = powder()
     if df is None:

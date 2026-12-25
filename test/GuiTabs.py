@@ -866,12 +866,12 @@ def test_files_are_grouped_into_the_values_of_a_series_and_a_file_without_a_valu
         from DMCpyZEBRA.gui import dmc_gui
     except (ImportError, SystemExit):
         return skip('no Qt')
-    # the CeBr3 series of 2023: four files at 63-66 mK (titled 0.062K), the next at 71 mK, one without a temperature
-    files = [type('File', (), {'temperature': np.array([t])})() for t in (0.0626, 0.0641, 0.0655, 0.0649, 0.0708, np.nan)]
+    # a made-up series: four files at 50-52 mK, the next at 57 mK, one without a temperature
+    files = [type('File', (), {'temperature': np.array([t])})() for t in (0.0500, 0.0512, 0.0523, 0.0518, 0.0566, np.nan)]
     groups, left = dmc_gui.seriesGroups(files, 'temperature', 0.05)
     assert [g for _v, g in groups] == [[0, 1, 3, 2], [4]] and left == [(5, 'no temperature recorded')]
-    assert np.isclose(groups[0][0], np.mean([0.0626, 0.0641, 0.0655, 0.0649]))
-    assert [dmc_gui.seriesName(v) for v in (groups[0][0], 7.6436)] == ['64 mK', '7.64 K']
+    assert np.isclose(groups[0][0], np.mean([0.0500, 0.0512, 0.0523, 0.0518]))
+    assert [dmc_gui.seriesName(v) for v in (groups[0][0], 5.1234)] == ['51 mK', '5.12 K']
     assert [g for _v, g in dmc_gui.seriesGroups(files, 'temperature', 0.01)[0]] == [[0], [1], [3, 2], [4]]
 
 
@@ -976,19 +976,24 @@ def test_integrate_asks_once_when_the_ub_misses_the_checked_reflections():
         _cache.pop('win', None)
 
 
-def test_a_click_sets_the_centre_of_the_selected_reflection_by_hand_also_for_a_series_and_clear_forgets_it(tmp_path):
+def test_the_pop_up_sets_the_centre_of_the_selected_reflection_by_hand_also_for_a_series_and_clear_all_forgets_it(tmp_path):
+    """The centre button left the main row for the pop-up "this
+    reflection...". A click in its rocking curve puts the A3 in its box, one in its detector picture the angle and the
+    height; nothing is kept before Apply. Kept for a series and listed in what it exports; "clear all set by hand" in
+    Settings forgets it."""
     win = window()
     if win is None:
         return skip('no Qt or no tutorial scans')
     from matplotlib.backend_bases import MouseEvent
     from DMCpyZEBRA import Integration
     tab = win.integrateTab
-    figure = tab.canvas.figure
 
-    def click(ax, x, y):
-        figure.canvas.draw()
+    def click(dialog, names, x, y):
+        canvas = dialog.canvas.canvas
+        canvas.draw()
+        ax = [ax for ax, shown in dialog.clickAxes.items() if shown == names][0]
         px, py = ax.transData.transform((x, y))
-        figure.canvas.callbacks.process('button_press_event', MouseEvent('button_press_event', figure.canvas, px, py, button=1))
+        canvas.callbacks.process('button_press_event', MouseEvent('button_press_event', canvas, px, py, button=1))
     try:
         quiet(win.sampleTab.applyUB)
         tab.fromTyped.setChecked(True)
@@ -996,32 +1001,37 @@ def test_a_click_sets_the_centre_of_the_selected_reflection_by_hand_also_for_a_s
         quiet(tab.integrate)
         tab.table.selectRow(1)
         hkl = tab._selected()['hkl']
+        key = Integration._key(hkl)
         a0, g0, z0 = tab._selected()['behind'][0]['region']['centre']
-        click(figure.axes[0], a0 + 0.3, np.mean(figure.axes[0].get_ylim()))
-        assert not tab.centres                                   # not while the button is up
-        tab.centreButton.setChecked(True)
-        quiet(click, figure.axes[0], a0 + 0.3, np.mean(figure.axes[0].get_ylim()))
+        quiet(tab.openByHand)
+        dialog = tab.byHandDialog
+        click(dialog, ('a3', None), a0 + 0.3, np.mean(dialog.canvas.figure.axes[0].get_ylim()))
+        assert not tab.byHand                                    # nothing before Apply
+        quiet(dialog.applyButton.click)
         row = tab._selected()
-        assert tab.centres == {Integration._key(hkl): (a0 + 0.3, None, None)} and row['hkl'] == hkl
-        assert np.isclose(row['behind'][0]['region']['centre'][0], a0 + 0.3, atol=1e-9)
-        assert 'centre by hand' in tab._flagText(row) and 'centre by hand        : 1' in tab.report.toPlainText()
-        quiet(click, figure.axes[1], abs(np.rad2deg(g0)) + 0.2, 1000.0 * z0 + 3.0)
+        assert list(tab.byHand) == [key] and row['hkl'] == hkl and tab.byHand[key]['centre'][1:] == (None, None)
+        assert abs(tab.byHand[key]['centre'][0] - (a0 + 0.3)) < 1e-4
+        assert np.isclose(row['behind'][0]['region']['centre'][0], tab.byHand[key]['centre'][0], atol=1e-9)
+        assert 'by hand' in tab._flagText(row) and 'set by hand           : 1' in tab.report.toPlainText()
+        quiet(tab.openByHand)
+        dialog = tab.byHandDialog
+        click(dialog, ('twoTheta', 'height'), abs(np.rad2deg(g0)) + 0.2, 1000.0 * z0 + 3.0)
+        quiet(dialog.applyButton.click)
         a, g, z = tab._selected()['behind'][0]['region']['centre']
-        assert np.allclose((a, abs(np.rad2deg(g)), 1000.0 * z), (a0 + 0.3, abs(np.rad2deg(g0)) + 0.2, 1000.0 * z0 + 3.0), atol=1e-6)
+        assert np.allclose((a, abs(np.rad2deg(g)), 1000.0 * z), (a0 + 0.3, abs(np.rad2deg(g0)) + 0.2, 1000.0 * z0 + 3.0), atol=1e-3)
         # a series (the two scans do not overlap: the reflection is in one) and what it exports
         win.ds[0].temperature, win.ds[1].temperature = np.array([20.0]), np.array([1.7])
         tab.seriesBox.setChecked(True)
         quiet(tab.integrate)
-        mine = [r for r in tab.results if Integration._key(r['hkl']) == Integration._key(hkl)]
+        mine = [r for r in tab.results if Integration._key(r['hkl']) == key]
         assert mine and all(r['centreByHand'] and np.allclose(r['region']['centre'], (a, g, z)) for r in mine)
-        assert not any(r['centreByHand'] for r in tab.results if Integration._key(r['hkl']) != Integration._key(hkl))
+        assert not any(r['centreByHand'] for r in tab.results if Integration._key(r['hkl']) != key)
         quiet(tab.exportTo, str(tmp_path / 'series.txt'))
-        assert '"centres"' in (tmp_path / 'series.txt').read_text()
+        assert '"byHand"' in (tmp_path / 'series.txt').read_text()
         tab.seriesBox.setChecked(False)
-        tab.a3ClearButton.click()
-        assert not tab.centres and not any(r.get('centreByHand') for r in tab.results)
+        quiet(tab.clearByHandButton.click)
+        assert not tab.byHand and not any(r.get('centreByHand') for r in tab.results)
     finally:
-        tab.centreButton.setChecked(False)
         tab.seriesBox.setChecked(False)
         _cache.pop('win', None)
 
@@ -1085,7 +1095,7 @@ def test_the_cell_of_a_ub_is_the_cell_its_b_matrix_was_made_from():
     except (ImportError, SystemExit):
         return skip('no Qt')
     from DMCpyZEBRA import UB
-    for cell in ([7.4, 7.4, 4.2, 90.0, 90.0, 120.0], [5.1, 6.2, 7.3, 81.0, 97.0, 112.0]):
+    for cell in ([7.0, 7.0, 4.0, 90.0, 90.0, 120.0], [5.1, 6.2, 7.3, 81.0, 97.0, 112.0]):
         ub = UB.rotationFromVector([0.3, -0.2, 0.9]) @ UB.bMatrix(cell)
         assert np.allclose(dmc_gui.cellFromUB(ub), cell, rtol=0, atol=1e-9), cell
 
@@ -1098,7 +1108,7 @@ def test_a_ub_typed_by_hand_is_applied_with_its_cell_and_a_singular_or_mirrored_
     from DMCpyZEBRA.gui import dmc_gui
     sample, complaints = win.sampleTab, _cache['complaints']
     saved, asked = dmc_gui.confirmBox, []
-    cell = [7.4, 7.4, 4.2, 90.0, 90.0, 120.0]
+    cell = [7.0, 7.0, 4.0, 90.0, 90.0, 120.0]
     typed = UB.rotationFromVector([0.1, -0.2, 0.3]) @ UB.bMatrix(cell)
     try:
         dmc_gui.confirmBox = lambda parent, title, text: asked.append(text) or True

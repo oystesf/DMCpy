@@ -4,6 +4,8 @@ None of these needs data files. The forward model below is written from the
 geometry (a cylinder of pixels round a sample that may sit off centre), not
 from the functions under test.
 """
+import re
+
 import numpy as np
 import pytest
 
@@ -320,7 +322,7 @@ def test_the_three_monoclinic_settings_keep_their_right_angles():
 
 
 def test_strong_reflections_joined_by_their_tails_are_not_lost():
-    # What happened on Ni3TeO6: the strongest reflections stand on tails and on
+    # What happened on a test set: the strongest reflections stand on tails and on
     # a ring that is above threshold, all of it one cluster wider than any
     # reflection, and the cluster was dropped whole.
     x = np.arange(-3.0, 3.0001, 0.03)
@@ -384,11 +386,11 @@ def _turned(seed=0):
 
 
 def test_an_orientation_without_a_seed_and_none_for_a_wrong_cell():
-    cell = [5.1, 5.1, 13.8, 90.0, 90.0, 120.0]
+    cell = [4.8, 4.8, 15.7, 90.0, 90.0, 120.0]                 # made up
     B = UB.bMatrix(cell)
     truth = _turned(7) @ B
     rng = np.random.default_rng(1)
-    k = [0.0, 0.0, 1.5]
+    k = [0.0, 0.0, 0.6]
     lattice = [h for h, _q in UB.allowedReflections(B, 4.5, 'R')][:40]
     hkls = [np.array(h, dtype=float) for h in lattice[::3]] + [np.array(h, dtype=float) + k for h in lattice[1::4]]
     peaks = [{'q': list(truth @ h + rng.normal(0.0, 0.004, 3)), 'hkl': None, 'status': 'new',
@@ -416,15 +418,109 @@ def test_an_orientation_without_a_seed_and_none_for_a_wrong_cell():
 
 
 def test_a_cell_parameter_that_moves_is_named():
-    cell = [5.1, 5.1, 13.8, 90.0, 90.0, 120.0]
-    longer = [5.1, 5.1, 14.5, 90.0, 90.0, 120.0]
+    cell = [4.8, 4.8, 15.7, 90.0, 90.0, 120.0]                 # made up
+    longer = [4.8, 4.8, 16.6, 90.0, 90.0, 120.0]
     truth = _turned(3) @ UB.bMatrix(longer)
     hkls = [[1, 0, 1], [0, 1, 2], [1, 1, 0], [1, 1, 3], [2, 0, 2], [-1, 1, 1], [0, 2, 1], [2, -1, 3], [1, -2, 0], [0, 0, 3]]
     peaks = [{'q': list(truth @ np.array(h, dtype=float)), 'hkl': h, 'status': 'indexed', 'a3': 0.0} for h in hkls]
     fit = UB.refine(cell, peaks, 2.5, fitCell=True)
-    assert abs(fit['cell'][2] - 14.5) < 0.01
+    assert abs(fit['cell'][2] - 16.6) < 0.01
     told = [w for w in fit['warnings'] if w.startswith('c moved')]
-    assert len(told) == 1 and '13.8' in told[0] and not any(w.startswith('a moved') for w in fit['warnings']), fit['warnings']
+    assert len(told) == 1 and '15.7' in told[0] and not any(w.startswith('a moved') for w in fit['warnings']), fit['warnings']
+
+
+
+def _planar(typed, true, hkls, noise=0.0005, seed=4, a3=0.0):
+    truth = _turned(3) @ UB.bMatrix(true)
+    rng = np.random.default_rng(seed)
+    return [{'q': list(truth @ np.array(h, dtype=float) + noise * rng.normal(size=3)), 'hkl': h, 'status': 'indexed',
+             'a3': a3} for h in hkls]
+
+
+HK0 = [[h, k, 0] for h in range(-3, 4) for k in range(-3, 4) if (h, k) != (0, 0)]
+H0L = [[h, 0, l] for h in range(-3, 4) for l in range(-3, 4) if (h, l) != (0, 0)]
+TYPED = [5.3, 5.3, 6.1, 90.0, 90.0, 120.0]          # made up
+TRUE = [5.33, 5.33, 6.04, 90.0, 90.0, 120.0]
+
+
+def test_from_h_k_0_reflections_a_of_a_hexagonal_cell_is_refined_and_c_held_and_named_in_words():
+    fit = UB.refine(TYPED, _planar(TYPED, TRUE, HK0), 2.5, fitCell=True)
+    assert abs(fit['cell'][0] - 5.33) < 1e-3 and fit['cell'][1] == fit['cell'][0] and fit['cell'][2] == 6.1, fit['cell']
+    assert fit['held'] == {'c': 'not determined by (h k 0) reflections'}
+    assert [row['name'] for row in fit['cellRefined']] == ['a'] and fit['cellRefined'][0]['old'] == 5.3
+    lines = UB.refinedLines(fit)
+    assert len(lines) == 2 and re.fullmatch(r'refined a = 5\.3 -> 5\.3[23]\d*\(\d+\) AA', lines[0]), lines
+    assert lines[1] == 'held c = 6.1 AA (not determined by (h k 0) reflections)'
+    assert not any('number' in w for w in fit['warnings']), fit['warnings']
+    assert fit['fit']['rms'] < 0.5 * fit['fitRotationOnly']['rms']
+
+
+def test_from_h_0_l_reflections_a_and_c_are_refined_and_a_parameter_held_by_hand_is_named():
+    peaks = _planar(TYPED, TRUE, H0L)
+    fit = UB.refine(TYPED, peaks, 2.5, fitCell=True)
+    assert fit['held'] == {} and [row['name'] for row in fit['cellRefined']] == ['a', 'c'] and fit['cellHeld'] == []
+    assert abs(fit['cell'][0] - 5.33) < 1e-3 and abs(fit['cell'][2] - 6.04) < 1e-3
+    held = UB.refine(TYPED, peaks, 2.5, fitCell=True, hold=('a',))
+    assert held['cell'][0] == 5.3 and [row['name'] for row in held['cellRefined']] == ['c']
+    assert UB.refinedLines(held)[1] == 'held a = 5.3 AA (unticked in What to refine)'
+    with pytest.raises(ValueError, match='hold names cell parameters'):
+        UB.refine(TYPED, peaks, 2.5, fitCell=True, hold=('length',))
+
+
+def test_a_monoclinic_cell_from_h_k_0_holds_beta_which_is_tied_to_a_and_c_which_nothing_moves():
+    typed, true = [6.0, 7.0, 8.0, 90.0, 105.0, 90.0], [6.05, 7.04, 8.0, 90.0, 105.0, 90.0]    # made up
+    fit = UB.refine(typed, _planar(typed, true, HK0), 2.5, fitCell=True)
+    assert fit['held'] == {'beta': 'not told apart from a by (h k 0) reflections',
+                           'c': 'not determined by (h k 0) reflections'}, fit['held']
+    assert [row['name'] for row in fit['cellRefined']] == ['a', 'b'] and fit['cell'][2:5] == [8.0, 90.0, 105.0]
+    assert abs(fit['cell'][0] - 6.05) < 2e-3 and abs(fit['cell'][1] - 7.04) < 2e-3
+
+
+def test_a_zero_that_a_turn_and_the_cell_take_up_together_is_held_by_its_multiple_correlation():
+    """Found in the GUI: six reflections of one length with noise. No exact tie shows before the
+    fit, the zero is 100 % correlated with the turn about the vertical and only 96 % with a, so no pair was held, and
+    the zero ran to -100 deg and a to 5.2. Its multiple correlation with all the others, the turn included, holds it."""
+    cell = [8.0, 8.0, 7.0, 90.0, 90.0, 120.0]           # made up
+    family = [[2, 0, 0], [-2, 0, 0], [0, 2, 0], [0, -2, 0], [2, -2, 0], [-2, 2, 0]]
+    U = rotation([0.0, 0.0, 1.0], 110.0) @ rotation([1.0, 0.0, 0.0], 1.5)
+    _ub, peaks = simulate(U, cell=cell, noise=0.002, seed=3, maxIndex=(2, 2, 2))
+    six = [p for p in peaks if p['hkl'] in family]
+    assert len(six) == 6
+    fit = UB.refine(cell, six, K, fitZero=True, fitCell=True)
+    assert fit['zero'] is None and abs(fit['cell'][0] - 8.0) < 0.01, (fit['zero'], fit['cell'])
+    assert re.fullmatch(r'not told apart from a turn of the crystal by \(h k 0\) reflections \(R = 99\.[89] %\)|'
+                        r'not told apart from a turn of the crystal by \(h k 0\) reflections \(R = 100\.0 %\)',
+                        fit['zeroRefused']), fit['zeroRefused']
+    assert fit['held'] == {'zero': fit['zeroRefused'], 'c': 'not determined by (h k 0) reflections'}
+    # with a second length the zero is told apart and fitted
+    two = [p for p in peaks if p['hkl'] in family + [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [1, -1, 0], [-1, 1, 0]]]
+    fit = UB.refine(cell, two, K, fitZero=True, fitCell=True)
+    assert 'zero' not in fit['held'] and abs(fit['zero']) < 0.1 and abs(fit['cell'][0] - 8.0) < 0.01, fit['held']
+
+
+def test_what_to_refine_greys_what_the_reflections_do_not_determine_and_not_what_is_held_by_hand(monkeypatch):
+    planar = _planar(TYPED, TRUE, HK0)
+    assert UB.undetermined(TYPED, planar, 2.5) == {'c': 'not determined by (h k 0) reflections'}
+    assert UB.undetermined(TYPED, _planar(TYPED, TRUE, H0L), 2.5, hold=('a',)) == {}
+    assert UB.undetermined(TYPED, planar[:1], 2.5) == {}
+    few = UB.undetermined(TYPED, planar[:4], 2.5, fitHeight=True)
+    assert 'at least 6 reflections' in few['height'] and few['c'] == 'not determined by (h k 0) reflections'
+    monkeypatch.setattr(flatPanel, 'CYLINDER', False)
+    flat = UB.undetermined(TYPED, planar, 2.5, fitHeight=True, fitZero=True)
+    assert flat['height'] == UB.HEIGHT_ON_PANEL and 'c' in flat
+    assert flat['zero'] == 'the geometry of the panel is not known: load the files'
+
+
+def test_a_value_with_its_error_and_a_set_of_reflections_in_words():
+    assert UB.withError(5.3412, 0.0021) == '5.341(2)' and UB.withError(5.3412, 0.0012) == '5.3412(12)'
+    assert UB.withError(0.0523, 0.0091) == '0.052(9)' and UB.withError(123.4, 3.0) == '123(3)'
+    assert UB.withError(1.2345, 0.0199) == '1.23(2)' and UB.withError(5.3412, float('nan')) == '5.341'
+    assert UB.reflectionSet(HK0) == '(h k 0) reflections' and UB.reflectionSet(H0L) == '(h 0 l) reflections'
+    assert UB.reflectionSet([[1, 1, 0], [2, 2, 1], [0, 0, 1]]) == '(h h l) reflections'
+    assert UB.reflectionSet([[1, -1, 0], [1, -1, 2]]) == '(h -h l) reflections'
+    assert UB.reflectionSet([[1, 0, 0], [2, 0, 0]]) == 'reflections along one line'
+    assert UB.reflectionSet([[1, 1, 1], [1, 0, -1], [2, 1, 0]]) == 'reflections of one plane (zone axis [1 -2 1])'
+    assert UB.reflectionSet([[1, 2, 3], [0, 1, 0], [1, 0, 1]]) == 'these reflections'
 
 
 def _blobs(places, width=0.02, background=1.0, noise=0.02, seed=0, step=0.03, half=1.5, halfZ=0.3):
@@ -511,3 +607,110 @@ def test_the_propagation_vector_is_refined_on_its_satellites():
     nothing = UB.refinePropagation(ub, peaks, [1 / 3, 1 / 3, 0])
     assert 'simple fraction' in nothing['message'] and nothing['vectors'] == [[1 / 3, 1 / 3, 0.0]]
     assert UB.simpleFraction(1 / 3) == (1, 3) and UB.simpleFraction(0.5) == (1, 2) and UB.simpleFraction(0.085) is None
+
+
+
+def test_the_friedel_spread_is_the_sample_one_and_one_pair_gives_no_error():
+    """Ported from DMC to ZEBRA: the spread of the Friedel shifts was np.std with ddof = 0,
+    and 0 for one pair. By hand: shifts 0.010 and 0.016 1/AA give a sample standard deviation of 0.006 / sqrt(2), an
+    error of the mean of 0.003 1/AA, and so a height error of 0.003 R / K (beam on the centre)."""
+    def pair(hkl, qz, shift):
+        h = np.asarray(hkl, dtype=float)
+        return [{'q': [0.5 * h[0], 0.5 * h[1], qz + shift], 'hkl': list(hkl), 'status': 'accepted'},
+                {'q': [-0.5 * h[0], -0.5 * h[1], -qz + shift], 'hkl': [-v for v in hkl], 'status': 'accepted'}]
+    found = UB.friedelOffset(pair([1, 0, 0], 0.2, 0.010) + pair([0, 1, 0], 0.1, 0.016), k=K)
+    assert abs(found['offset'] - 0.013) < 1e-12 and abs(found['height'] - 0.013 * RADIUS / K) < 1e-12
+    assert abs(found['spread'] - 0.006 / np.sqrt(2.0)) < 1e-12, found['spread']
+    assert abs(found['heightSigma'] - 0.003 * RADIUS / K) < 1e-12, found
+    one = UB.friedelOffset(pair([1, 0, 0], 0.2, 0.010), k=K)
+    assert abs(one['height'] - 0.010 * RADIUS / K) < 1e-12
+    assert one['spread'] is None and one['heightSigma'] is None, one
+
+
+
+def _seenOnDMC(q, k, radius, side, dz=0.0, zero=0.0, reduced=0.0):
+    """Forward model of DMC, beam on the centre: (q, a3) that a reduction which put the sample at the height `reduced`
+    and knew no 2theta zero reports for a reflection really at q, with the sample really dz higher and the detector
+    really `zero` deg further on (in the sense of DataFile.twoThetaOffset). The ray leaves (0, 0, reduced + dz) and
+    meets the cylinder of pixels; the reduction sees that pixel from (0, 0, reduced), turned back by the zero."""
+    q = np.asarray(q, dtype=float)
+    a3 = UB.braggA3(q, k, side=side)
+    turn = UB.rotationA3(a3)
+    kf = turn.T @ q + np.array([0.0, k, 0.0])
+    assert abs(np.linalg.norm(kf) - k) < 1e-9 * k
+    d = kf / np.linalg.norm(kf)
+    pixel = np.array([0.0, 0.0, reduced + dz]) + radius / np.hypot(d[0], d[1]) * d
+    c, s = np.cos(np.deg2rad(-zero)), np.sin(np.deg2rad(-zero))
+    believed = np.array([c * pixel[0] - s * pixel[1], s * pixel[0] + c * pixel[1], pixel[2] - reduced])
+    return turn @ (k * believed / np.linalg.norm(believed) - np.array([0.0, k, 0.0])), float(a3)
+
+
+def test_the_peaks_are_moved_by_the_height_and_zero_of_a_refinement_as_refine_moved_them():
+    """Ported from DMC to ZEBRA's DMC code (DMC's test of the button needs DMC's tutorial
+    scans, which this package does not read): Refine UB fitted the UB to the positions moved by the refined height and
+    zero, and refined the propagation vector on the positions as measured. correctedPeaks moves copies of the peaks as
+    refine moved them. Forward model: the sample 3 mm higher and the detector 0.05 deg further on than a reduction with
+    the sample at 2 mm knew; refine finds both, and the moved peaks are where the reflections are."""
+    cell = [5.0, 6.0, 7.0, 90.0, 90.0, 90.0]            # made up
+    true = rotation((0.0, 0.0, 1.0), 20.0) @ UB.bMatrix(cell)
+    dz, zero, reduced = 0.003, 0.05, 0.002
+    peaks = []
+    for hkl in [(1, 0, 0), (0, 1, 0), (1, 1, 0), (2, 0, 0), (0, 2, 0), (-1, 2, 0), (2, -1, 0), (2, 1, 0)]:
+        for sign in (1, -1):
+            index = [sign * v for v in hkl]
+            q, a3 = _seenOnDMC(true @ np.array(index, dtype=float), K, RADIUS, 1.0, dz=dz, zero=zero, reduced=reduced)
+            peaks.append({'q': [float(v) for v in q], 'hkl': index, 'a3': a3, 'status': 'accepted'})
+    fit = UB.refine(cell, peaks, K, fitHeight=True, fitZero=True, radius=RADIUS, reducedHeight=reduced)
+    assert abs(fit['height'] - dz) < 1e-6 and abs(fit['zero'] - zero) < 1e-4, (fit['height'], fit['zero'])
+    assert (fit['k'], fit['radius'], fit['reducedHeight']) == (K, RADIUS, reduced)
+    moved = UB.correctedPeaks(peaks, fit)
+    assert max(np.linalg.norm(np.asarray(m['q']) - true @ np.asarray(p['hkl'], float)) for m, p in zip(moved, peaks)) < 1e-5
+    assert min(np.linalg.norm(np.asarray(p['q']) - true @ np.asarray(p['hkl'], float)) for p in peaks) > 1e-3   # as seen
+    assert all(m is not p for m, p in zip(moved, peaks))
+    # nothing refined that moves a peak, or a peak without its A3: copied as it is
+    assert [m['q'] for m in UB.correctedPeaks(peaks, dict(fit, height=None, zero=None))] == [p['q'] for p in peaks]
+    assert UB.correctedPeaks([dict(peaks[0], a3=None)], fit)[0]['q'] == peaks[0]['q']
+
+
+
+def test_the_refine_report_gives_the_zero_and_the_friedel_height_on_top_of_what_is_set():
+    """Ported from DMC to ZEBRA's DMC code (DMC's test needs its tutorial scans): the
+    report printed the 2theta zero as '0 -> x' whatever zero the data carried, and the Friedel height as a total with
+    the scatter of the pairs as its error. The zero is now 'set -> set + change', as Apply puts it on the data, and the
+    Friedel height is on top of the height that is set, with the error of the mean, std(ddof=1) / sqrt(n), by hand
+    from the pairs; one pair gives no error. Forward model: set height 2 mm and zero 0.1 deg; really 1 mm higher and
+    0.05 deg further on."""
+    import types
+    dmc_gui = pytest.importorskip('DMCpyZEBRA.gui.dmc_gui')
+    cell = [5.0, 6.0, 7.0, 90.0, 90.0, 90.0]            # made up
+    true = rotation((0.0, 0.0, 1.0), 20.0) @ UB.bMatrix(cell)
+    rng = np.random.RandomState(4)
+    peaks = []
+    for hkl in [(1, 0, 0), (0, 1, 0), (1, 1, 0), (2, 0, 0), (0, 2, 0), (-1, 2, 0), (2, -1, 0), (2, 1, 0)]:
+        for sign in (1, -1):
+            index = [sign * v for v in hkl]
+            q, a3 = _seenOnDMC(true @ np.array(index, dtype=float), K, RADIUS, 1.0, dz=0.001, zero=0.05, reduced=0.002)
+            peaks.append({'q': [float(v) for v in q + rng.normal(0.0, 0.0002, 3)], 'hkl': index, 'a3': a3,
+                          'status': 'accepted'})
+    fit = UB.refine(cell, peaks, K, fitHeight=True, fitZero=True, radius=RADIUS, reducedHeight=0.002)
+    df = types.SimpleNamespace(sample=types.SimpleNamespace(UB=fit['ubRotationOnly']), sampleOffsetZ=0.002,
+                               twoThetaOffset=0.1)
+    seed = UB.residuals(fit['ubRotationOnly'], [(p['hkl'], p['q']) for p in peaks])
+    friedel = UB.friedelOffset(peaks, k=K, radius=RADIUS)
+    tab = types.SimpleNamespace(main=types.SimpleNamespace(ds=[]))       # describeFit asks the window for nothing else
+    text = '\n'.join(dmc_gui.UBTab.describeFit(tab, seed, fit, friedel, df))
+    line = re.search(r'\n2theta zero          : \+0\.100 -> ([+-][0-9.]+)\(\d+\) deg \(a correction of ([+-][0-9.]+)'
+                     r'\(\d+\) deg\)\n', text)
+    assert line, text
+    new, change = float(line.group(1)), float(line.group(2))
+    assert abs(new - (0.1 + change)) < 2e-3 and abs(new - 0.15) < 0.01, (new, change)
+    shifts = np.array([row['offset'] for row in friedel['pairs']])
+    error = 1e3 * np.std(shifts, ddof=1) / np.sqrt(len(shifts)) * RADIUS / K
+    line = re.search(r'\nFriedel pairs        : (\d+), height ([+-][0-9.]+) \+- ([0-9.]+) mm on top of the \+2\.00 mm '
+                     r'that is set', text)
+    assert line and int(line.group(1)) == len(shifts) == 8, text
+    assert abs(float(line.group(2)) - 1.0) < 0.1 and line.group(3) == '%.2f' % error, (line.group(0), error)
+    one = UB.friedelOffset([p for p in peaks if tuple(p['hkl']) in ((1, 0, 0), (-1, 0, 0))], k=K, radius=RADIUS)
+    text = '\n'.join(dmc_gui.UBTab.describeFit(tab, seed, fit, one, df))
+    assert re.search(r'\nFriedel pairs        : 1, height [+-][0-9.]+ mm on top of the \+2\.00 mm that is set \(no '
+                     r'error from one pair\)', text), text

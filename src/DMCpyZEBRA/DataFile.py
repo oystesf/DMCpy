@@ -956,6 +956,8 @@ class DataFile(object):
         pixelPosition = np.array(self.pixelPosition)
         pixelPosition[2] = self.nuPixel[:,column][:,np.newaxis]
         ylabel = 'nu [deg], middle column'
+        # (ZEBRA) along the flat panel runs gamma, not 2theta once the arm is lifted (cos 2theta = cos gamma cos nu)
+        labels = {} if flatPanel.CYLINDER else {'xlabel': 'gamma [deg], middle row'}
         # the frames that can be used, in the order of the angle that moves: the viewer turns a falling list of values
         # round, but not the counts that belong to it
         use = np.flatnonzero(~self.frameMask)
@@ -965,7 +967,7 @@ class DataFile(object):
         data = np.array(self.intensity[use],dtype=np.float32)
         data[self.mask[use]] = np.nan
 
-        return InteractiveViewer.InteractiveViewer(data,twoTheta,pixelPosition,np.asarray(values)[use],frames=use,scanParameter = scanParameter,scanValueUnit=unit,ylabel = ylabel,colorbar=True,**kwargs)
+        return InteractiveViewer.InteractiveViewer(data,twoTheta,pixelPosition,np.asarray(values)[use],frames=use,scanParameter = scanParameter,scanValueUnit=unit,ylabel = ylabel,colorbar=True,**dict(labels,**kwargs))
 
     @property
     def correctedTwoTheta(self):

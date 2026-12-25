@@ -31,6 +31,7 @@ import sys
 import json
 import datetime
 import traceback
+import weakref
 import warnings
 from fractions import Fraction
 
@@ -349,7 +350,7 @@ def seriesPairs(ds, files, reference):
 
 
 def seriesName(value, parameter='temperature'):
-    """A value of a series as it is written on a panel: 64 mK, 7.64 K, 0.5 T, file number 12105; typed values with the
+    """A value of a series as it is written on a panel: 50 mK, 5.12 K, 0.5 T, file number 12105; typed values with the
     name (unit) they were given: field 0.5 T."""
     if parameter == 'temperature':
         return '%.0f mK' % (value * 1e3) if value < 1 else '%.2f K' % value
@@ -380,7 +381,7 @@ def parseVector(text, n=3):
     try:
         # fractions as well: a satellite is 1/3 1/3 0, not 0.3333 0.3333 0
         return [float(Fraction(p)) for p in parts]
-    except (ValueError, ZeroDivisionError):
+    except (ValueError, ZeroDivisionError, OverflowError):      # OverflowError: 1e400 is a Fraction but no float
         raise ValueError('expected {0} numbers (fractions like 1/3 are fine), got "{1}"'.format(n, text))
 
 
@@ -645,6 +646,78 @@ def reportException(parent, what):
     box.exec_()
 
 
+class ElidedLabel(QtWidgets.QLabel):
+    """One line, cut with '...' to the width it is given; text() and the tooltip give all of it."""
+
+    def __init__(self, text='', minimum=120, parent=None):
+        super(ElidedLabel, self).__init__(parent)
+        self.fullText = ''
+        self.minimum = minimum
+        self.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Fixed)
+        self.setText(text)
+
+    def setText(self, text):
+        self.fullText = text or ''
+        self.setToolTip(self.fullText)
+        self.updateGeometry()
+        self._elide()
+
+    def text(self):
+        return self.fullText
+
+    def _elide(self):
+        shown = self.fontMetrics().elidedText(self.fullText, QtCore.Qt.ElideRight, max(self.width() - 2, 0))
+        QtWidgets.QLabel.setText(self, shown)
+
+    def sizeHint(self):
+        hint = super(ElidedLabel, self).sizeHint()
+        return QtCore.QSize(self.fontMetrics().boundingRect(self.fullText).width() + 8, hint.height())
+
+    def minimumSizeHint(self):
+        return QtCore.QSize(min(self.minimum, self.sizeHint().width()), super(ElidedLabel, self).minimumSizeHint().height())
+
+    def resizeEvent(self, event):
+        super(ElidedLabel, self).resizeEvent(event)
+        self._elide()
+
+    def changeEvent(self, event):
+        super(ElidedLabel, self).changeEvent(event)
+        if event.type() == QtCore.QEvent.FontChange:
+            self.updateGeometry()
+            self._elide()
+
+
+class StatusBar(QtWidgets.QStatusBar):
+    """Messages in a label of their own left of the fixed labels, so that the two never share space: each is cut with
+    '...' to its room (the fixed ones keep theirs first) and says all of itself in its tooltip. showMessage, clearMessage
+    and currentMessage as QStatusBar's."""
+
+    def __init__(self, parent=None):
+        super(StatusBar, self).__init__(parent)
+        self.message = ''
+        self.messageLabel = ElidedLabel()
+        self.messageLabel.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
+        self.messageLabel.setMinimumWidth(150)      # the fixed labels keep their room first, the message this much
+        self.addWidget(self.messageLabel, 1)
+        self.timer = QtCore.QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.clearMessage)
+
+    def showMessage(self, text, timeout=0):
+        self.timer.stop()
+        self.message = text or ''
+        self.messageLabel.setText(self.message)
+        if timeout > 0 and self.message:
+            self.timer.start(timeout)
+        self.messageChanged.emit(self.message)
+
+    def clearMessage(self):
+        self.showMessage('')
+
+    def currentMessage(self):
+        return self.message
+
+
 class Busy(object):
     """Wait cursor plus a status message for work too short to thread.
 
@@ -800,9 +873,49 @@ class LoadWorker(QtCore.QObject):
             self.failed.emit(traceback.format_exc())
 
 
+class IntegrateWorker(QtCore.QObject):
+    """An integration off the GUI thread (IntegrateTab._inWorker): `job(progress, stop)` is run, and what it gives,
+    the exception it raised, whether it was stopped and how far it came are kept for the GUI thread."""
+
+    progress = Signal(int, int, str)
+    finished = Signal()
+
+    def __init__(self, job):
+        super(IntegrateWorker, self).__init__()
+        self.job = job
+        self.result = self.error = None
+        self.reached = (0, 0, '')
+        self._stop = False
+
+    def stop(self):
+        self._stop = True
+
+    @property
+    def stopped(self):
+        return self._stop
+
+    def _progress(self, done, total, name):
+        self.reached = (done, total, name)
+        self.progress.emit(done, total, name)
+
+    def run(self):
+        try:
+            self.result = self.job(self._progress, lambda: self._stop)
+        except Exception as exc:        # handed to the GUI thread, which shows it in the crash box
+            self.error = exc
+        self.finished.emit()
+
+
 # --------------------------------------------------------------------------- #
 #  Files
 # --------------------------------------------------------------------------- #
+
+def deliver(slot, worker, arguments):
+    """What a worker sent, to the slot of a tab held weakly, with the worker (FilesTab._inThread)."""
+    method = slot()
+    if method is not None:
+        method(*arguments, worker=worker)
+
 
 class FilesTab(QtWidgets.QWidget):
 
@@ -818,7 +931,6 @@ class FilesTab(QtWidgets.QWidget):
         self._checked = {}      # path: (key of the file, its row) checked on loading, in case a scan running meanwhile lists it
         self.thread = None
         self.worker = None
-        self._stopped = []
         self.loadThread = None
         self.loadWorker = None
         self._build()
@@ -970,13 +1082,9 @@ class FilesTab(QtWidgets.QWidget):
         self.entries, self.rows = [], []
         self.table.setRowCount(0)
         self.worker = ScanWorker(folder, not self.rescanBox.isChecked())
-        self.thread = QtCore.QThread(self)
-        self.worker.moveToThread(self.thread)
-        self.thread.started.connect(self.worker.run)
-        self.worker.progress.connect(self._progress)
-        self.worker.found.connect(self._found)
-        self.worker.finished.connect(self._scanDone)
-        self.worker.failed.connect(self._scanFailed)
+        self.thread = self._inThread(self.worker, [(self.worker.progress, self._progress), (self.worker.found, self._found),
+                                                   (self.worker.finished, self._scanDone),
+                                                   (self.worker.failed, self._scanFailed)])
         self.progress.setVisible(True)
         self.statusMessage.emit('scanning %s' % folder)
         self.thread.start()
@@ -992,24 +1100,39 @@ class FilesTab(QtWidgets.QWidget):
         worker.stop()
         thread.quit()
         thread.wait(30000)
-        self._stopped.append(worker)    # kept, so that what it sent before it stopped is still known as its own
         self.thread = self.worker = None
 
-    def _fromRunningScan(self):
-        """Whether a signal comes from the scan that runs now, not from one that was stopped (a signal called directly counts)."""
-        sender = self.sender()
-        return sender is None or sender is self.worker or not isinstance(sender, ScanWorker)
+    def _inThread(self, worker, slots):
+        """Start `worker` in a thread of its own; each (signal, slot) reaches the slot with the worker that sent it, as
+        slot(*arguments, worker=worker). Not by sender(): a worker may be gone when what it sent arrives, and sender() then
+        points at freed memory (the Scan crash). The connections hold the worker; Qt deletes it, and the thread, only when
+        the thread has finished, which is after its last signal was handled (quit comes from that slot) or after it was
+        stopped and disconnected. Never deleted by Python inside one of its own slots."""
+        thread = QtCore.QThread(self)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        for signal, slot in slots:      # the tab held weakly: a connection keeps only its worker alive, not the window
+            signal.connect(lambda *arguments, slot=weakref.WeakMethod(slot), worker=worker: deliver(slot, worker, arguments))
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        thread.start()
+        return thread
 
-    def _progress(self, done, total, name):
-        if not self._fromRunningScan():
+    def _fromRunningScan(self, worker=None):
+        """Whether a signal comes from the scan that runs now, not from one that was stopped (a slot called directly, and
+        the loading, count)."""
+        return worker is None or worker is self.worker or not isinstance(worker, ScanWorker)
+
+    def _progress(self, done, total, name, worker=None):
+        if not self._fromRunningScan(worker):
             return
         self.progress.setMaximum(max(total, 1))
         self.progress.setValue(done)
         self.progress.setFormat('%s  (%d/%d)' % (name, done, total))
 
-    def _found(self, rows):
+    def _found(self, rows, worker=None):
         """A block of rows of the scan that runs: shown at once, below those already there."""
-        if not self._fromRunningScan():
+        if not self._fromRunningScan(worker):
             return
         rows = [self._checkedRow(e) for e in rows]
         self.entries.extend(rows)
@@ -1022,8 +1145,8 @@ class FilesTab(QtWidgets.QWidget):
         kept = self._checked.get(entry['path'])
         return kept[1] if kept and kept[0] == dmccore._cacheKey(entry['path']) else entry
 
-    def _scanDone(self, entries):
-        if not self._fromRunningScan():
+    def _scanDone(self, entries, worker=None):
+        if not self._fromRunningScan(worker):
             return
         self._finishThread()
         entries = [self._checkedRow(e) for e in entries]
@@ -1044,8 +1167,8 @@ class FilesTab(QtWidgets.QWidget):
         else:
             self.repopulate()
 
-    def _scanFailed(self, tb):
-        if not self._fromRunningScan():
+    def _scanFailed(self, tb, worker=None):
+        if not self._fromRunningScan(worker):
             return
         self._finishThread()
         sys.stderr.write(tb)
@@ -1236,19 +1359,15 @@ class FilesTab(QtWidgets.QWidget):
     def _startLoading(self, paths, anyway=()):
         wanted = set(paths)
         self.loadWorker = LoadWorker(paths, anyway, dict((e['path'], e) for e in self.entries if e['path'] in wanted))
-        self.loadThread = QtCore.QThread(self)
-        self.loadWorker.moveToThread(self.loadThread)
-        self.loadThread.started.connect(self.loadWorker.run)
-        self.loadWorker.progress.connect(self._progress)
-        self.loadWorker.finished.connect(self._loadDone)
-        self.loadWorker.failed.connect(self._loadFailed)
         self.progress.setVisible(True)
         self.loadButton.setEnabled(False)
         self.statusMessage.emit('loading %d files' % len(paths))
         self._loadingPaths = paths
-        self.loadThread.start()
+        self.loadThread = self._inThread(self.loadWorker, [(self.loadWorker.progress, self._progress),
+                                                           (self.loadWorker.finished, self._loadDone),
+                                                           (self.loadWorker.failed, self._loadFailed)])
 
-    def _loadDone(self, result):
+    def _loadDone(self, result, worker=None):
         paths = self._loadingPaths
         self._finishLoadThread()
         ds, refused, checked = result
@@ -1270,7 +1389,7 @@ class FilesTab(QtWidgets.QWidget):
         self.statusMessage.emit('loaded %d files' % len(ds))
         self.dataLoaded.emit(ds)
 
-    def _loadFailed(self, tb):
+    def _loadFailed(self, tb, worker=None):
         self._finishLoadThread()
         sys.stderr.write(tb)
         errorBox(self, APP_NAME, 'Loading failed.\n\n%s'
@@ -1471,6 +1590,12 @@ class FilesTab(QtWidgets.QWidget):
                         fg = DataSet.DataSet([copy.copy(ds[i]) for i, _j in pairs])
                         fg.directSubtractDS(DataSet.DataSet([ds[j] for _i, j in pairs]))
                         sets.append(('%s - %s' % (seriesName(value, p), seriesName(reference[0], p)), value, fg))
+            if not sets:
+                # no difference at all: the series is kept as it was (an empty one made the whole-series cuts raise)
+                errorBox(self, APP_NAME, 'Nothing was subtracted: no file has a file of the reference with the same A3 '
+                         'steps. The series is kept as it was.\n\n'
+                         + '\n'.join(os.path.basename(ds[i].fileName) for i, _why in left))
+                return
             self.main.series = dict(series, sets=sets)
             if left:
                 errorBox(self, APP_NAME, 'Left out, without a file of the reference with the same A3 steps:\n'
@@ -1631,15 +1756,29 @@ class SampleTab(QtWidgets.QWidget):
         self.projection = None
         #: said in the label when the vectors could not be put on new files
         self.projectionNote = ''
+        #: what Index without a seed put into the empty boxes, and the cell it was found with: {'p1': text, 'p2': text,
+        #: 'cell': [a, b, c, alpha, beta, gamma]}, a box typed into since as None; None when it put nothing there
+        self.filledProjection = None
         self.p1Edit = QtWidgets.QLineEdit('')
         self.p2Edit = QtWidgets.QLineEdit('')
         projTip = ('The two HKL directions the 3D viewer plots along.\n\n'
                    'They need no UB: they are kept and used as soon as there is one.\n'
                    'Apply UB leaves them as they are; if both are empty there, they\n'
                    'become the two reflections of the box above.  The third axis is\n'
-                   'taken orthogonal to these two.')
-        for edit, example in ((self.p1Edit, '1 1 0'), (self.p2Edit, '0 0 1')):
+                   'taken orthogonal to these two.\n\n'
+                   'Index without a seed (UB tab) names the plane by them: of the\n'
+                   'equivalent settings it takes the one with p1 and p2 horizontal.\n'
+                   'If both are empty it fills them with the scattering plane it found,\n'
+                   'with (0 0 1) as p2, upwards in the figures, when it is in the plane.\n'
+                   'Those it filled are cleared when a new cell comes, typed or with new\n'
+                   'files: a, b or c more than %g %% from the cell they were found with, or\n'
+                   'alpha, beta or gamma more than %g deg (another lattice type).  An\n'
+                   'adjusted or refined cell keeps them, and so does another scan of the\n'
+                   'same crystal.  Vectors typed here are never cleared.'
+                   % (100 * autoUB.NEW_CELL_LENGTH, autoUB.NEW_CELL_ANGLE))
+        for key, edit, example in (('p1', self.p1Edit, '1 1 0'), ('p2', self.p2Edit, '0 0 1')):
             edit.setPlaceholderText('e.g. %s' % example)
+            edit.textEdited.connect(lambda _text, key=key: self._typedInto(key))
         grid.addWidget(pair('p1 (HKL)', self.p1Edit, projTip), 0, 0)
         grid.addWidget(pair('p2 (HKL)', self.p2Edit, projTip), 0, 1)
         self.setProjectionButton = QtWidgets.QPushButton('Set projection vectors')
@@ -1666,10 +1805,55 @@ class SampleTab(QtWidgets.QWidget):
         self.ubChanged.connect(self.updateProjectionLabel)
         for w in self.cellEdits:
             w.valueChanged.connect(self._cellChanged)
+            # typed: judged when the box is left, not at every key (5.1 typed over 5.0 passes through 5)
+            w.editingFinished.connect(lambda: self.forgetFilledProjection())
         self.updateProjectionLabel()
 
     def unitCell(self):
         return [w.value() for w in self.cellEdits]
+
+    def fillProjection(self, p1, p2):
+        """Put p1 and p2 (text) into the boxes for Index without a seed; they are its own until typed into."""
+        self.p1Edit.setText(p1)
+        self.p2Edit.setText(p2)
+        self.filledProjection = {'p1': p1, 'p2': p2, 'cell': [float(v) for v in self.unitCell()]}
+
+    def _typedInto(self, key):
+        if self.filledProjection is not None:
+            self.filledProjection[key] = None
+
+    def forgetFilledProjection(self):
+        """Clear the boxes Index without a seed filled, and nobody typed into since, when the cell is a new one
+        (autoUB.newCell against the cell they were found with); an adjusted cell keeps them."""
+        filled = self.filledProjection
+        if filled is None or not autoUB.newCell(filled['cell'], self.unitCell()):
+            return
+        self.filledProjection = None
+        cleared = [key for key, edit in (('p1', self.p1Edit), ('p2', self.p2Edit))
+                   if filled[key] is not None and edit.text() == filled[key]]
+        for key in cleared:
+            getattr(self, key + 'Edit').setText('')
+        if cleared:
+            text = lambda cell: ' '.join('%g' % round(float(v), 4) for v in cell)
+            self.statusMessage.emit('%s from Index without a seed cleared: new cell %s, they were found with %s'
+                                    % (' and '.join(cleared), text(self.unitCell()), text(filled['cell'])))
+
+    def filledSettings(self):
+        """For the settings file: what Index without a seed filled ('' for nothing) and the cell then (the cell now when
+        it filled nothing, so that the entry is always of one kind)."""
+        filled = self.filledProjection or {}
+        return {'p1': filled.get('p1') or '', 'p2': filled.get('p2') or '',
+                'cell': [float(v) for v in filled.get('cell', self.unitCell())]}
+
+    def setFilledSettings(self, saved):
+        """Back from the settings file, after the boxes; anything not of that kind is taken as nothing filled."""
+        self.filledProjection = None
+        try:
+            p1, p2, cell = saved.get('p1'), saved.get('p2'), [float(v) for v in saved.get('cell')]
+        except (AttributeError, TypeError, ValueError):
+            return
+        if len(cell) == 6 and isinstance(p1, str) and isinstance(p2, str) and (p1 or p2):
+            self.filledProjection = {'p1': p1 or None, 'p2': p2 or None, 'cell': cell}
 
     def _cellChanged(self, *_args):
         """Without a UB the vectors on the files follow the cell typed here; the label always does."""
@@ -1684,6 +1868,7 @@ class SampleTab(QtWidgets.QWidget):
     def setUnitCell(self, cell):
         for w, v in zip(self.cellEdits, cell):
             w.setValue(float(v))
+        self.forgetFilledProjection()
 
     def applyUB(self):
         ds = self.main.ds
@@ -2016,7 +2201,7 @@ class SampleTab(QtWidgets.QWidget):
                 continue
             try:
                 vector = [float(Fraction(part)) for part in text]
-            except (ValueError, ZeroDivisionError):
+            except (ValueError, ZeroDivisionError, OverflowError):
                 vector = []
             if len(vector) != 3:
                 if not quiet:
@@ -2164,10 +2349,10 @@ class SampleTab(QtWidgets.QWidget):
             for r in proj:
                 lines.append('   ' + '  '.join('%+8.4f' % v for v in np.ravel(r)))
         lines.append('')
-        lines.append('sample height : %+.2f mm%s   2theta zero : %+.3f deg'
+        lines.append('sample height : %+.2f mm%s   2theta zero : %+.3f deg%s'
                      % (1e3 * float(df.sampleOffsetZ),
                         ' (beam follows the sample)' if getattr(df, 'beamFollowsSample', False) else '',
-                        float(df.twoThetaOffset)))
+                        float(df.twoThetaOffset), ' (+ lowers |2theta|)' if flatPanel.CYLINDER else ''))
         if self.ubApplied and (float(df.sampleOffsetZ) or float(df.twoThetaOffset)):
             lines.append('   Q1 and Q2 above are positions as they were read; after a change of height')
             lines.append('   or zero read them again before applying the two-reflection UB anew.')
@@ -2237,14 +2422,22 @@ class UBTab(QtWidgets.QWidget):
         self.fitHeight = QtWidgets.QCheckBox('sample height')
         self.fitHeight.setToolTip('Refine how far the sample sits above or below the centre of the\n'
                                   'detector.  Refused when the reflections cannot tell a height\n'
-                                  'from a tilt.')
+                                  'from a tilt, and on the flat panel of ZEBRA, where the nu zero\n'
+                                  'of the panel moves the reflections the same way.')
         self.fitCell = QtWidgets.QCheckBox('cell')
-        self.fitCell.setToolTip('Refine the cell within its lattice system.  Off by default:\n'
-                                'fitting cell and orientation together lets a wrong index hide\n'
-                                'in a wrong cell.')
+        self.fitCell.setToolTip('Refine the cell within its lattice system, in the parameters the reflections\n'
+                                'determine: c is held when they are all (h k 0).  Which parameters: What to\n'
+                                'refine.  Off by default: fitting cell and orientation together lets a wrong\n'
+                                'index hide in a wrong cell.')
         self.fitZero = QtWidgets.QCheckBox('2theta zero')
-        self.fitZero.setToolTip('Refine an offset of the detector angle.  It and the cell both\n'
-                                'change |Q|, so refining the two together is flagged.')
+        self.fitZero.setToolTip('Refine an offset of the detector angle (on ZEBRA the gamma of the panel; its nu\n'
+                                'zero and distance are in What to refine).  It and the cell both change |Q|, so\n'
+                                'refining the two together is flagged.\n\n' +
+                                ('A positive zero lowers |2theta|: it is added to the 2theta of the\n'
+                                 'pixels, which is negative on DMC.  The twoThetaOffset of the powder\n'
+                                 'export goes the other way: it is added to |2theta|.' if flatPanel.CYLINDER else
+                                 'On ZEBRA a positive zero is added to the gamma of the arm, as the gamma\n'
+                                 'zero of the panel calibration ("Detector calibration..." in the Files tab).'))
         self.beamFollows = QtWidgets.QCheckBox('beam follows sample')
         self.beamFollows.setToolTip('Leave unticked for the focusing monochromator: the beam is\n'
                                     'aimed at the centre of the goniometer and a displaced sample\n'
@@ -2288,8 +2481,19 @@ class UBTab(QtWidgets.QWidget):
                              'not simple fractions: of "1/3 1/3 0.085" only the third.  The result is\n'
                              'in the report, and goes to the Sample tab when the refined UB is applied.')
         self.refinedK = None
+        # the cell parameters chosen in What to refine, by name, whatever the lattice ('a' is a = b of a hexagonal cell)
+        self.refineCell = {name: True for name in UB.CELL_PARAMETERS['triclinic']}
+        # the extras of ZEBRA's flat panel that have no tick of their own in this row
+        self.refineExtra = {'nuZero': False, 'distance': False}
+        self.choiceButton = QtWidgets.QPushButton('What to refine...')
+        self.choiceButton.setToolTip('One tick per free parameter of the cell of the Sample tab, and the sample height,\n'
+                                     'the 2theta zero and the propagation vector.  What the ticked reflections do not\n'
+                                     'determine is greyed, the reason in its tooltip, and held when refining.  The\n'
+                                     'choice is saved with the settings.')
+        self.choiceButton.clicked.connect(self.whatToRefine)
         row.addWidget(label('also refine:'))
-        for w in (self.fitHeight, self.fitCell, self.fitZero, self.fitK, self.beamFollows, self.useSatellites):
+        for w in (self.fitHeight, self.fitCell, self.fitZero, self.fitK, self.beamFollows, self.useSatellites,
+                  self.choiceButton):
             row.addWidget(w)
         row.addStretch(1)
         grid.addLayout(row, 2, 0, 1, 3)
@@ -2630,6 +2834,21 @@ class UBTab(QtWidgets.QWidget):
     def predictSettings(self):
         return {'radius': self.radius.value(), 'sn': self.minSN.value(), 'limits': [w.value() for w in self.limits]}
 
+    def searchSettings(self):
+        """The settings of the peak search and of indexing, for the settings file."""
+        return {'sigmas': self.searchSigmas.value(), 'tolerance': self.indexTolerance.value(),
+                'maskAluminium': self.maskAl.isChecked(), 'maskCopper': self.maskCu.isChecked()}
+
+    def setSearchSettings(self, saved):
+        """The settings of the peak search from the settings file; a key that is missing keeps its value."""
+        saved = saved if isinstance(saved, dict) else {}
+        for key, box in (('sigmas', self.searchSigmas), ('tolerance', self.indexTolerance)):
+            if key in saved:
+                box.setValue(float(saved[key]))
+        for key, box in (('maskAluminium', self.maskAl), ('maskCopper', self.maskCu)):
+            if isinstance(saved.get(key), bool):
+                box.setChecked(saved[key])
+
     def setPredictSettings(self, d):
         self.radius.setValue(float(d.get('radius', 0.12)))
         self.minSN.setValue(float(d.get('sn', 6.0)))
@@ -2740,10 +2959,12 @@ class UBTab(QtWidgets.QWidget):
         return True
 
     def volume(self):
-        """The binned volume, kept while the files, the sample height, the 2theta zero and the voxel stay the same."""
+        """The binned volume, kept while the files, the sample height, the 2theta zero, the panel and the voxel stay the
+        same."""
         ds, vectors = self.main.ds, self.propagationVector()
         key = (tuple(d.fileName for d in ds), tuple(float(d.sampleOffsetZ) for d in ds),
                tuple(float(d.twoThetaOffset) for d in ds), repr(vectors),
+               repr([[getattr(d, name, None) for name in ('radius', 'nu', 'twoThetaPosition', 'pixelOffset')] for d in ds]),
                tuple(float(c) for c in np.ravel(ds[0].sample.unitCell)))
         if self._volume is None or self._volume[0] != key:
             self._volume = (key,) + tuple(UB.binVolume(ds, vectors))
@@ -3087,11 +3308,12 @@ class UBTab(QtWidgets.QWidget):
             for row in pairs:
                 lines.append('  %3g %3g %3g   %+8.4f   %+8.4f   %+8.4f' % (tuple(row['hkl']) + (row['up'], row['down'], row['offset'])))
             lines += ['',
-                      'mean shift      : %+.4f 1/AA, spread %.4f over the pairs' % (found['offset'], found['spread'])]
+                      'mean shift      : %+.4f 1/AA, %s' % (found['offset'], 'one pair' if found['spread'] is None else
+                                                            'standard deviation %.4f over the pairs' % found['spread'])]
             if found['height'] is not None:
-                error = abs(found['height'] / found['offset']) * found['spread'] / np.sqrt(len(pairs)) if found['offset'] else 0.0
-                lines += ['sample height   : %+.2f +- %.2f mm on top of the %+.2f mm that is set  (%s)'
-                          % (1e3 * found['height'], 1e3 * error, 1e3 * float(df.sampleOffsetZ),
+                error = 'no error from one pair' if found['heightSigma'] is None else '+- %.2f' % (1e3 * found['heightSigma'])
+                lines += ['sample height   : %+.2f %s mm on top of the %+.2f mm that is set  (%s)'
+                          % (1e3 * found['height'], error, 1e3 * float(df.sampleOffsetZ),
                              'beam follows the sample' if self.beamFollows.isChecked() else 'beam on the centre'),
                           '',
                           'No orientation and no cell enter this. To apply it: tick "sample height" and Refine UB,',
@@ -3099,10 +3321,13 @@ class UBTab(QtWidgets.QWidget):
         self.report.setPlainText('\n'.join(lines))
         self.statusMessage.emit('%d Friedel pairs' % len(pairs))
 
-    def _refineK(self, ub):
+    def _refineK(self, ub, fit=None, panels=None):
         """Refine the propagation vectors on their satellites for a given UB.
         Returns (text for the field or None, lines for the report). The peaks
-        are left indexed with the UB and the vectors as they were."""
+        are left indexed with the UB and the vectors as they were. With `fit`,
+        the result of UB.refine that gave the UB, the positions are first moved
+        by its height and zero (ZEBRA: by its panel, on `panels`), as the UB was
+        fitted to them."""
         sample = self.main.sampleTab
         typed = sample.typedVectors()
         if not typed:
@@ -3111,7 +3336,7 @@ class UBTab(QtWidgets.QWidget):
         vectors = [arm for arm, _number, _sign in arms]
         free = [[UB.simpleFraction(float(c)) is None for c in typed[number]] for _arm, number, _sign in arms]
         tolerance, centring = self.indexTolerance.value(), self.centring.currentText()
-        peaks = [dict(p) for p in self.peaks]
+        peaks = UB.correctedPeaks(self.peaks, fit, panels) if fit is not None else [dict(p) for p in self.peaks]
         UB.indexPeaks(ub, peaks, tolerance, centring, vectors)
         first = UB.refinePropagation(ub, peaks, vectors, free=free)
         if first['message']:
@@ -3257,13 +3482,24 @@ class UBTab(QtWidgets.QWidget):
             except ValueError:
                 errorBox(self, APP_NAME, 'Type p1 and p2, the plane the crystal is aligned in, on the Sample tab first.')
                 return
+        # typed p1 and p2 choose which of the equivalent settings comes out (the one with them horizontal, if any);
+        # both empty: they are filled with the scattering plane found
+        typed = [sample.p1Edit.text().strip(), sample.p2Edit.text().strip()]
+        projection = plane
+        if projection is None and all(typed):
+            try:
+                projection = (parseVector(typed[0]), parseVector(typed[1]))
+            except ValueError as exc:
+                errorBox(self, APP_NAME, 'p1 and p2 on the Sample tab: %s' % exc)
+                return
         # the UB the files carry only chooses which of the equivalent settings comes out
         reference = ds[0].fileUB if all(getattr(df, 'fileUB', None) is not None and not zebraUB.problem(
             df.fileUB / (2.0 * np.pi), df.fileCell) and zebraUB.same(ds[0].fileUB, df.fileUB) for df in ds) else None
         try:
             with Busy(self.main, 'indexing without a seed'):
                 found = autoUB.findUB(cell, self.peaks, self.centring.currentText(), self.propagationVector(),
-                                      plane=plane, reference=reference, tolerance=min(self.indexTolerance.value(), 0.05))
+                                      plane=plane, reference=reference, projection=projection,
+                                      tolerance=min(self.indexTolerance.value(), 0.05))
         except Exception:
             reportException(self, 'Indexing')
             return
@@ -3275,15 +3511,30 @@ class UBTab(QtWidgets.QWidget):
         if sample.ubApplied and not self._chooseUB(np.asarray(ds[0].sample.UB, dtype=float), found['ub']):
             self.report.setPlainText('index without a seed, from %s: %s\nThe current UB was kept.' % (source, found['message']))
             return
+        scattering = found['scatteringPlane']
+        if projection is not None:
+            p1, p2 = projection
+            said = 'Projection vectors (%s) and (%s), as typed on the Sample tab' % (autoUB.hklText(p1), autoUB.hklText(p2))
+            if found['projectionTilt'] > autoUB.TILT:
+                said += (', kept; they are not the scattering plane (%.1f deg from the horizontal), which is %s'
+                         % (found['projectionTilt'], '(%s) and (%s)' % (autoUB.hklText(scattering[0]), autoUB.hklText(
+                             scattering[1])) if scattering else 'not one of low indices'))
+        elif scattering is not None:
+            p1, p2 = scattering[:2]
+            said = 'Projection vectors (%s) and (%s): the scattering plane' % (autoUB.hklText(p1), autoUB.hklText(p2))
+            if not any(typed):
+                said += ', put into the empty boxes p1 and p2 of the Sample tab'
+        else:
+            p1, p2 = UB.planeVectors(found['ub'])
+            said = ('Projection vectors (%s) and (%s): the horizontal plane is not one of low indices'
+                    % (autoUB.hklText(p1), autoUB.hklText(p2)))
         try:
-            if sample.p1Edit.text().strip() and sample.p2Edit.text().strip():
-                p1, p2 = parseVector(sample.p1Edit.text()), parseVector(sample.p2Edit.text())
-            else:
-                p1, p2 = UB.planeVectors(found['ub'])
             UB.applyToDataSet(ds, {'ub': found['ub'], 'cell': cell}, p1, p2)
         except Exception:
             reportException(self, 'Applying the UB')
             return
+        if projection is None and scattering is not None and not any(typed):
+            sample.fillProjection(autoUB.hklText(p1), autoUB.hklText(p2))
         sample.projection = ([float(v) for v in p1], [float(v) for v in p2])
         sample.ubApplied = True
         sample.ubSource = 'indexed without a seed: ' + found['message']
@@ -3296,12 +3547,198 @@ class UBTab(QtWidgets.QWidget):
         self._fillPeakTable()
         self.report.setPlainText('\n'.join(['index without a seed, from ' + source + ':'] + found['lines'] + [
             'Predict again with the new UB.',
-            'Projection vectors (%g %g %g) and (%g %g %g).' % (tuple(p1) + tuple(p2)),
+            said + '.',
             self.indexedText(count),
             '', 'Next: Refine UB, then look at the predicted peaks in the 3D viewer.']))
         sample.describe()
         self.statusMessage.emit('UB found without a seed: ' + found['message'])
         sample.ubChanged.emit()
+
+    def _usedForRefine(self):
+        """The peaks Refine UB uses: indexed and ticked "use", satellites only when asked for, and of a reflection both
+        predicted (measured) and found the measured one, each hkl once."""
+        satellites = self.useSatellites.isChecked()
+        used = [p for p in self.peaks if p.get('hkl') is not None and p.get('status') != 'rejected'
+                and p.get('state') not in ('predicted', 'not found')
+                and (satellites or not p.get('satellite'))]
+        measured = {tuple(p['hkl']) for p in used if p.get('state')}
+        used = [p for p in used if p.get('state') or tuple(p['hkl']) not in measured]   # one hkl once
+        seen = set()
+        return [p for p in used if not p.get('state') or not (tuple(p['hkl']) in seen or seen.add(tuple(p['hkl'])))]
+
+    def refineChoices(self):
+        """What to refine, for the settings: one bool per key."""
+        choices = {'cell': self.fitCell.isChecked()}
+        choices.update((name, bool(self.refineCell.get(name, True))) for name in UB.CELL_PARAMETERS['triclinic'])
+        choices.update({'height': self.fitHeight.isChecked(), 'zero': self.fitZero.isChecked(),
+                        'propagation': self.fitK.isChecked()})
+        choices.update((name, bool(self.refineExtra[name])) for name in ('nuZero', 'distance'))
+        return choices
+
+    def setRefineChoices(self, saved):
+        """What to refine from the settings; a key that is missing keeps its default."""
+        saved = saved if isinstance(saved, dict) else {}
+        for key, box in (('cell', self.fitCell), ('height', self.fitHeight), ('zero', self.fitZero),
+                         ('propagation', self.fitK)):
+            if isinstance(saved.get(key), bool):
+                box.setChecked(saved[key])
+        for name in UB.CELL_PARAMETERS['triclinic']:
+            if isinstance(saved.get(name), bool):
+                self.refineCell[name] = saved[name]
+        for name in ('nuZero', 'distance'):
+            if isinstance(saved.get(name), bool):
+                self.refineExtra[name] = saved[name]
+
+    def _kProblem(self):
+        """Why the propagation vector cannot be refined with these peaks, or ''."""
+        typed = self.main.sampleTab.typedVectors(quiet=True)
+        if not typed:
+            return 'none is set on the Sample tab'
+        if all(UB.simpleFraction(float(c)) is not None for vector in typed for c in vector):
+            return 'all its components are simple fractions'
+        if not any(p.get('satellite') and p.get('hkl') is not None and p.get('status') != 'rejected' for p in self.peaks):
+            return 'no satellite is indexed'
+        return ''
+
+    def whatToRefine(self):
+        """The pop-up "What to refine": a tick per free parameter of the cell (in a box that is the "cell" tick), the
+        sample height, the 2theta zero and the propagation vector. What the reflections ticked "use" do not determine is
+        greyed, the reason in its tooltip, judged again at every tick; a greyed tick keeps the choice. OK sets it."""
+        if self.peaks:
+            self._readPeakTable()
+        cell = self.main.sampleTab.unitCell()
+        system, names = UB.cellParameters(cell)
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle('What to refine')
+        layout = QtWidgets.QVBoxLayout(dialog)
+        dialog.judged = label('')
+        layout.addWidget(dialog.judged)
+        dialog.cellBox = QtWidgets.QGroupBox('cell, %s lattice (%s)' % (system, UB.CELL_KEPT[system]))
+        dialog.cellBox.setCheckable(True)
+        dialog.cellBox.setChecked(self.fitCell.isChecked())
+        cellLayout = QtWidgets.QVBoxLayout(dialog.cellBox)
+        dialog.ticks = {}
+        for name in names:
+            dialog.ticks[name] = QtWidgets.QCheckBox(UB.CELL_LABELS.get((system, name), name))
+            dialog.ticks[name].setChecked(bool(self.refineCell.get(name, True)))
+            cellLayout.addWidget(dialog.ticks[name])
+        layout.addWidget(dialog.cellBox)
+        instrument = QtWidgets.QGroupBox('instrument and sample')
+        instrumentLayout = QtWidgets.QVBoxLayout(instrument)
+        # DMC: a sample height and a 2theta zero; ZEBRA's flat panel: its gamma and nu zeros and distance (a height
+        # there moves the reflections as the nu zero does, and is greyed)
+        extras = ((('height', 'sample height'), ('zero', '2theta zero')) if flatPanel.CYLINDER else
+                  (('zero', '2theta zero (gamma)'), ('nuZero', 'nu zero'), ('distance', 'panel distance'),
+                   ('height', 'sample height')))
+        state = {'height': self.fitHeight.isChecked(), 'zero': self.fitZero.isChecked()}
+        state.update(self.refineExtra)
+        for key, words in extras:
+            dialog.ticks[key] = QtWidgets.QCheckBox(words)
+            dialog.ticks[key].setChecked(bool(state[key]))
+            instrumentLayout.addWidget(dialog.ticks[key])
+        layout.addWidget(instrument)
+        magnetic = QtWidgets.QGroupBox('magnetic')
+        magneticLayout = QtWidgets.QVBoxLayout(magnetic)
+        dialog.ticks['propagation'] = QtWidgets.QCheckBox('propagation vector')
+        dialog.ticks['propagation'].setChecked(self.fitK.isChecked())
+        magneticLayout.addWidget(dialog.ticks['propagation'])
+        layout.addWidget(magnetic)
+        dialog.tips = {'height': self.fitHeight.toolTip(), 'zero': self.fitZero.toolTip(), 'propagation': self.fitK.toolTip(),
+                       'nuZero': 'A tilt of the panel off the arm\'s nu.  It lifts every reflection alike, as a sample\n'
+                                 'height does on DMC, and is refused the same way.',
+                       'distance': 'A change of the distance from the sample to the panel, the same for every file (the\n'
+                                   'angle per pixel).  Only reflections away from the middle of the panel carry it.'}
+        dialog.cell = cell
+        buttons = QtWidgets.QDialogButtonBox()
+        dialog.okButton = buttons.addButton(QtWidgets.QDialogButtonBox.Ok)
+        buttons.addButton(QtWidgets.QDialogButtonBox.Cancel)
+        buttons.rejected.connect(dialog.reject)
+        dialog.okButton.clicked.connect(lambda *_args: (self._takeChoice(dialog), dialog.accept()))
+        layout.addWidget(buttons)
+        dialog.cellBox.toggled.connect(lambda *_args: self._judgeChoice(dialog))
+        for box in dialog.ticks.values():
+            box.toggled.connect(lambda *_args: self._judgeChoice(dialog))
+        self._judgeChoice(dialog)
+        self.choiceDialog = dialog
+        dialog.setModal(True)
+        dialog.show()
+        return dialog
+
+    def _judgeChoice(self, dialog):
+        """Grey in the pop-up what the reflections do not determine with the ticks as they stand (UB.undetermined),
+        and the height and the zero by what a refinement with each of them ticked would do."""
+        ds, ticks = self.main.ds, dialog.ticks
+        used = self._usedForRefine() if self.peaks else []
+        names = [name for name in UB.CELL_PARAMETERS['triclinic'] if name in ticks]
+        judged, error = {}, ''
+        if not flatPanel.CYLINDER and 'height' in ticks:
+            judged['height'] = UB.HEIGHT_ON_PANEL         # with files or without
+        if ds is not None:
+            df = ds[0]
+            options = dict(k=float(df.Ki), useSatellites=self.useSatellites.isChecked(),
+                           hold=tuple(name for name in names if not ticks[name].isChecked()),
+                           beamFollowsSample=self.beamFollows.isChecked(), radius=float(df.radius),
+                           monochromatorDistance=float(df.monochromatorDistance), reducedHeight=float(df.sampleOffsetZ))
+            extras = [key for key in ('height', 'zero', 'nuZero', 'distance') if key in ticks]
+            flags = {'fitHeight': 'height', 'fitZero': 'zero', 'fitNuZero': 'nuZero', 'fitDistance': 'distance'}
+            asked = {flag: key in ticks and ticks[key].isChecked() for flag, key in flags.items()}
+            try:
+                if not flatPanel.CYLINDER:
+                    options['panels'] = UB.panelGeometries(ds)
+                judged = UB.undetermined(dialog.cell, used, fitCell=dialog.cellBox.isChecked(), **dict(options, **asked))
+            except ValueError as exc:                    # not judged; Refine UB says the same
+                judged, error = {}, str(exc)
+            for key in extras:
+                if not ticks[key].isChecked() and not error:      # what it would be ticked; each on its own
+                    try:
+                        trial = UB.undetermined(dialog.cell, used, fitCell=dialog.cellBox.isChecked(), **dict(
+                            options, **{flag: asked[flag] or name == key for flag, name in flags.items()}))
+                    except ValueError as exc:
+                        trial = {key: str(exc)}
+                    if key in trial:
+                        judged[key] = trial[key]
+        problem = self._kProblem()
+        if problem:
+            judged['propagation'] = problem
+        for key, box in ticks.items():
+            # a cell parameter only inside a ticked cell box (Qt greys them when it is unticked, before this is called)
+            box.setEnabled(key not in judged and (key not in names or dialog.cellBox.isChecked()))
+            box.setToolTip('held: ' + judged[key] if key in judged else dialog.tips.get(key, 'Refined when ticked and the cell box is ticked.'))
+        if error:
+            dialog.judged.setText('Not judged: %s.' % error)
+        elif len(used) >= 2:
+            dialog.judged.setText('Judged on the %d indexed reflections ticked "use": %s.'
+                                  % (len(used), UB.reflectionSet([p['hkl'] for p in used])))
+        else:
+            dialog.judged.setText('Fewer than two indexed reflections are ticked "use": nothing is greyed for the cell; '
+                                  'what they do not determine is held when you refine.')
+        dialog.held = judged
+        return judged
+
+    def _takeChoice(self, dialog):
+        """OK in the pop-up: the ticks as they are, greyed ones too (they are held by the reflections, not by choice)."""
+        self.fitCell.setChecked(dialog.cellBox.isChecked())
+        for name, box in dialog.ticks.items():
+            if name in self.refineCell:
+                self.refineCell[name] = box.isChecked()
+        self.fitHeight.setChecked(dialog.ticks['height'].isChecked())
+        self.fitZero.setChecked(dialog.ticks['zero'].isChecked())
+        self.fitK.setChecked(dialog.ticks['propagation'].isChecked())
+        for name in self.refineExtra:
+            if name in dialog.ticks:
+                self.refineExtra[name] = dialog.ticks[name].isChecked()
+        self.statusMessage.emit('what to refine: ' + (', '.join(
+            [name for name, box in dialog.ticks.items() if box.isChecked() and box.isEnabled() and
+             (name not in self.refineCell or dialog.cellBox.isChecked())]) or 'the orientation only'))
+
+    def _panelExtras(self):
+        """(fitNuZero, fitDistance, panels) for UB.refine: the extras of ZEBRA's flat panel as chosen, and the files'
+        panels when any extra of the panel is asked for; nothing on DMC."""
+        if flatPanel.CYLINDER:
+            return False, False, None
+        nu, distance = bool(self.refineExtra['nuZero']), bool(self.refineExtra['distance'])
+        wanted = nu or distance or self.fitZero.isChecked()
+        return nu, distance, (UB.panelGeometries(self.main.ds) if wanted else None)
 
     def refineUB(self):
         ds = self.main.ds
@@ -3310,13 +3747,7 @@ class UBTab(QtWidgets.QWidget):
             return
         self._readPeakTable()
         satellites = self.useSatellites.isChecked()
-        used = [p for p in self.peaks if p.get('hkl') is not None and p.get('status') != 'rejected'
-                and p.get('state') not in ('predicted', 'not found')
-                and (satellites or not p.get('satellite'))]
-        measured = {tuple(p['hkl']) for p in used if p.get('state')}
-        used = [p for p in used if p.get('state') or tuple(p['hkl']) not in measured]   # one hkl once
-        seen = set()
-        used = [p for p in used if not p.get('state') or not (tuple(p['hkl']) in seen or seen.add(tuple(p['hkl'])))]
+        used = self._usedForRefine()
         if len(used) < 2:
             errorBox(self, APP_NAME, 'A UB needs at least two indexed reflections; %d are ticked.'
                      % len(used))
@@ -3331,18 +3762,25 @@ class UBTab(QtWidgets.QWidget):
         try:
             with Busy(self.main, 'refining the UB'):
                 seed = UB.residuals(df.sample.UB, [(p['hkl'], p['q']) for p in used])
+                fitNuZero, fitDistance, panels = self._panelExtras()
                 fit = UB.refine(cell, used, k, fitHeight=self.fitHeight.isChecked(),
                                 fitCell=self.fitCell.isChecked(), fitZero=self.fitZero.isChecked(),
                                 beamFollowsSample=self.beamFollows.isChecked(),
                                 radius=float(df.radius),
                                 monochromatorDistance=float(df.monochromatorDistance),
-                                useSatellites=satellites, reducedHeight=float(df.sampleOffsetZ))
+                                useSatellites=satellites, reducedHeight=float(df.sampleOffsetZ),
+                                hold=tuple(name for name, on in self.refineCell.items() if not on),
+                                fitNuZero=fitNuZero, fitDistance=fitDistance, panels=panels)
                 try:
                     friedel = UB.friedelOffset(used, k=k, beamFollowsSample=self.beamFollows.isChecked(),
                                                radius=float(df.radius),
                                                monochromatorDistance=float(df.monochromatorDistance))
                 except ValueError as refused:
-                    friedel = {'pairs': [], 'offset': None, 'spread': None, 'height': None, 'refused': str(refused)}
+                    friedel = {'pairs': [], 'offset': None, 'spread': None, 'height': None, 'heightSigma': None,
+                               'refused': str(refused)}
+        except ValueError as refused:       # what the refinement refuses, e.g. reflections all along one line: said plainly
+            errorBox(self, APP_NAME, 'The UB is not refined: %s.' % refused)
+            return
         except Exception:
             reportException(self, 'UB refinement')
             return
@@ -3353,7 +3791,7 @@ class UBTab(QtWidgets.QWidget):
         self.refinedK = None
         if self.fitK.isChecked():
             try:
-                self.refinedK, more = self._refineK(np.asarray(fit['ub'], dtype=float))
+                self.refinedK, more = self._refineK(np.asarray(fit['ub'], dtype=float), fit, panels)
                 lines += [''] + more
                 if self.refinedK:
                     lines.append('                      goes to the Sample tab with "Apply refined UB"')
@@ -3377,28 +3815,57 @@ class UBTab(QtWidgets.QWidget):
                  '                       %.4f 1/AA as refined' % fit['fit']['rms'],
                  'worst reflection     : (%g %g %g)  %.4f 1/AA' % (tuple(worst['hkl']) + (worst['gap'],)),
                  'turned from current  : %.3f deg' % angle]
+        signed = lambda value, sigma: ('+' if value >= 0 else '') + UB.withError(value, sigma, least=2)
         if fit['refused']:
             lines.append('sample height        : NOT FITTED -- ' + fit['refused'])
         elif fit['height'] is not None:
-            lines.append('sample height        : %+.2f +- %.2f mm on top of the %+.2f mm set   (%s; height/tilt '
-                         'correlation %.2f)'
-                         % (1e3 * fit['height'], 1e3 * fit['heightSigma'], 1e3 * float(df.sampleOffsetZ),
+            set_, change, sigma = 1e3 * float(df.sampleOffsetZ), 1e3 * fit['height'], 1e3 * fit['heightSigma']
+            lines.append('sample height        : %+.2f -> %s mm (a correction of %s mm; %s; height/tilt correlation %.2f)'
+                         % (set_, signed(set_ + change, sigma), signed(change, sigma),
                             'seen' if fit['heightSeen'] else 'not significant', fit['correlation']))
             lines.append('                       the orientation-only fit had turned the crystal '
                          '%.3f deg to absorb it' % fit['tiltAbsorbed'])
-        if fit['zero'] is not None:
-            lines.append('2theta zero          : %+.3f +- %.3f deg' % (fit['zero'], fit['zeroSigma']))
-        if fit['cellSigma'] is not None:
-            lines.append('cell                 : ' + '  '.join('%.4f' % c for c in fit['cell']))
-            lines.append('   sigma (free ones) : ' + '  '.join('%.4f' % c for c in fit['cellSigma']))
+        zeroName = '2theta zero (gamma)' if fit.get('panel') or not flatPanel.CYLINDER else '2theta zero'
+
+        def calibrated(key):        # (ZEBRA) the zero of the calibration the panel of the file was made with
+            return float(flatPanel.calibrationOf(df).get(key, 0.0)) if hasattr(df, 'panelGeometry') else 0.0
+        # a zero as Apply puts it on the data: what is set -> that plus the correction
+        if fit.get('zeroRefused'):
+            lines.append('%-21s: NOT FITTED -- %s' % (zeroName, fit['zeroRefused']))
+        elif fit['zero'] is not None:
+            set_ = calibrated('gamma0') if fit.get('panel') else float(df.twoThetaOffset)
+            lines.append('%-21s: %+.3f -> %s deg (a correction of %s deg)'
+                         % (zeroName, set_, signed(set_ + fit['zero'], fit['zeroSigma']), signed(fit['zero'], fit['zeroSigma'])))
+        if fit.get('nuZeroRefused'):
+            lines.append('nu zero              : NOT FITTED -- ' + fit['nuZeroRefused'])
+        elif fit.get('nuZero') is not None:
+            set_ = calibrated('nu0')
+            lines.append('nu zero              : %+.3f -> %s deg (a correction of %s deg)'
+                         % (set_, signed(set_ + fit['nuZero'], fit['nuZeroSigma']), signed(fit['nuZero'], fit['nuZeroSigma'])))
+        if fit.get('distanceRefused'):
+            lines.append('panel distance       : NOT FITTED -- ' + fit['distanceRefused'])
+        elif fit.get('distance') is not None:
+            change, sigma = 1e3 * fit['distance'], 1e3 * fit['distanceSigma']
+            pairs = sorted({(round(1e3 * float(d.radius), 1), round(float(d.panelGeometry['distance'][1]), 1))
+                            for d in self.main.ds if hasattr(d, 'panelGeometry')})
+            lines.append('panel distance       : %s mm (a change of %s mm; the files: %s)' % (
+                '; '.join('%g -> %s' % (used_, UB.withError(used_ + change, sigma, least=1)) for used_, _file in pairs),
+                signed(change, sigma), ', '.join('%g mm' % file_ for _used, file_ in pairs)))
+        if fit.get('panel'):
+            lines.append('panel geometry       : ' + fit['panelNote'])
+        for i, line in enumerate(UB.refinedLines(fit)):
+            lines.append(('%-21s: ' % ('cell (%s)' % fit['latticeSystem']) if i == 0 else ' ' * 23) + line)
         if friedel.get('refused'):
             lines.append('Friedel pairs        : ' + friedel['refused'])
         elif friedel['offset'] is None:
             lines.append('Friedel pairs        : none measured, so the height has no independent check')
         else:
-            lines.append('Friedel pairs        : %d, vertical shift %+.4f +- %.4f 1/AA -> height %+.2f mm'
-                         % (len(friedel['pairs']), friedel['offset'], friedel['spread'],
-                            1e3 * friedel['height']))
+            # a correction on top of the height that is set, as the button "Check Friedel pairs" says it
+            error = ' (no error from one pair)' if friedel['heightSigma'] is None else ''
+            lines.append('Friedel pairs        : %d, height %+.2f%s mm on top of the %+.2f mm that is set%s'
+                         % (len(friedel['pairs']), 1e3 * friedel['height'],
+                            '' if error else ' +- %.2f' % (1e3 * friedel['heightSigma']),
+                            1e3 * float(df.sampleOffsetZ), error))
         for warning in fit['warnings']:
             lines.append('WARNING              : ' + warning)
         lines.append('')
@@ -3406,8 +3873,8 @@ class UBTab(QtWidgets.QWidget):
         return lines
 
     def applyRefined(self):
-        ds = self.main.ds
-        if ds is None or self.refined is None:
+        ds, refined = self.main.ds, self.refined
+        if ds is None or refined is None:
             return
         self._readPeakTable()
         try:
@@ -3421,23 +3888,35 @@ class UBTab(QtWidgets.QWidget):
         except ValueError as exc:
             errorBox(self, APP_NAME, str(exc))
             return
+        # taken before the wait cursor: Busy processes the events, and the second click of a double click would apply
+        # it again inside this one; that click now finds nothing to apply
+        self.refined = None
+        self.applyRefinedButton.setEnabled(False)
         try:
             with Busy(self.main, 'applying the refined UB'):
-                UB.applyToDataSet(ds, self.refined, p1, p2)
+                UB.applyToDataSet(ds, refined, p1, p2)
         except Exception:
+            self.refined = refined
+            self.applyRefinedButton.setEnabled(True)
             reportException(self, 'Applying the UB')
             return
         # before the cell is set: its signal refreshes the label and rewrites vectors when there is no UB
         self.main.sampleTab.projection = ([float(v) for v in p1], [float(v) for v in p2])
         self.main.sampleTab.ubApplied = True
         self.main.sampleTab.ubSource = ('refined from %d reflections (rms %.4f 1/AA)'
-                                        % (self.refined['count'], self.refined['fit']['rms']))
-        self.main.sampleTab.setUnitCell(self.refined['cell'])
+                                        % (refined['count'], refined['fit']['rms']))
+        self.main.sampleTab.setUnitCell(refined['cell'])
         if self.refinedK:
             self.propagation.setText(self.refinedK)
         self.refinedK = None
-        moved = self.refined.get('height') is not None or self.refined.get('zero') is not None
-        if moved:
+        moved = any(refined.get(name) is not None for name in ('height', 'zero', 'nuZero', 'distance'))
+        if refined.get('panel'):
+            # the panel of every file loaded later is made the same way, and the status line says so (provisional)
+            flatPanel.CALIBRATION.clear()
+            flatPanel.CALIBRATION.update(flatPanel.calibrationOf(ds[0]))
+            self.main.calibrationNote = flatPanel.note([d.panelGeometry for d in ds if hasattr(d, 'panelGeometry')])
+            self.main.refreshStatus()
+        elif moved:
             self.main.sampleTab.height.setValue(1e3 * float(ds[0].sampleOffsetZ))
         self.refined = None
         self.applyRefinedButton.setEnabled(False)
@@ -3451,7 +3930,7 @@ class UBTab(QtWidgets.QWidget):
             # where they now are, and indexed with the UB just applied.
             self.findPeaks()
             self.report.setPlainText(
-                'Refined UB applied together with a sample height or a 2theta zero. That moves every peak,\n'
+                'Refined UB applied together with a sample height, a zero or a panel distance. That moves every peak,\n'
                 'so the peaks were found again in the new geometry and indexed with the new UB:\n\n'
                 + self.report.toPlainText())
         elif self.peaks:
@@ -3464,6 +3943,309 @@ class UBTab(QtWidgets.QWidget):
 # --------------------------------------------------------------------------- #
 #  Integrate
 # --------------------------------------------------------------------------- #
+
+#: the methods whose region has an A3 window and background ends, and those whose region is in
+#: standard deviations of the spot: what the pop-up "this reflection..." offers
+BOX_FAMILY = ('box', 'adaptive', 'profile', 'intArea')
+SHAPE_FAMILY = ('shape', 'gaussian')
+
+
+def _byHandFrom(blob):
+    """What was set by hand, from the settings file: {'h k l': {...}}, the hkl as text and the centre a list."""
+    found = {}
+    for text, entry in (blob if isinstance(blob, dict) else {}).items():
+        try:
+            key = Integration._key([float(v) for v in str(text).split()])
+            if len(key) != 3 or not isinstance(entry, dict):
+                continue
+            kept = {}
+            centre = entry.get('centre')
+            if centre is not None:
+                centre = tuple(None if v is None else float(v) for v in centre)
+                if len(centre) == 3 and any(v is not None for v in centre):
+                    kept['centre'] = centre
+            for name in ('a3Half', 'background', 'peakSigmas', 'shellSigmas'):
+                if entry.get(name) is not None:
+                    kept[name] = float(entry[name])
+        except (TypeError, ValueError):
+            continue
+        if kept:
+            found[key] = kept
+    return found
+
+
+class ByHandDialog(QtWidgets.QDialog):
+    """One reflection set by hand, in a pop-up: its centre, the size of its region and its background, as the method has
+    them. An empty box is automatic, the automatic value greyed in it. Preview integrates with what is typed and keeps
+    nothing; Apply keeps it in the tab's byHand, for that reflection in every file, and integrates again; Reset this
+    reflection forgets it."""
+
+    #: the boxes: name, label, tip
+    BOXES = (('a3', 'A3 (deg)', 'The centre in A3.  A click in the rocking curve puts it there.'),
+             ('angle', '%s (deg)', 'The centre across the detector, with its sign.  A click in a picture puts it there.'),
+             ('height', 'height (mm)', 'The centre in height on the detector.  A click in a picture puts it there.'),
+             ('a3Half', 'A3 half-width (deg)', 'Half-width in A3 of the peak window of this reflection.'),
+             ('peakSigmas', 'peak (sd)', 'The peak region of this reflection, in standard deviations of its spot.'),
+             ('background', 'background ends', 'Width of each background end of the A3 window, as a fraction of the\n'
+                                                'half-width of the peak part (at least two steps); 0 for no background.'),
+             ('shellSigmas', 'shell (sd)', 'The outer edge of the background shell of this reflection, in standard\n'
+                                           'deviations of its spot; it must reach beyond the peak.'))
+
+    def __init__(self, tab, row):
+        super(ByHandDialog, self).__init__(tab)
+        self.tab, self.row = tab, row
+        self.key = Integration._key(row['hkl'])
+        self.before, self.after, self.afterScan = row['behind'][0], None, None
+        self.beforeScan = self.before.get('source') or tab.main.ds[self.before['fileIndex']]
+        self.method = self.before.get('method') or tab.method()
+        self.clickAxes = {}
+        files = sorted(set(os.path.basename(str(r.get('file', ''))) for r in row['behind']))
+        self.setWindowTitle('(%s)  %s  %s' % (' '.join('%g' % round(v, 3) for v in row['hkl']), ', '.join(files),
+                                              self.method))
+        self.used = ('a3', 'angle', 'height') + (('a3Half', 'background') if self.method in BOX_FAMILY else
+                                                 ('peakSigmas', 'shellSigmas') if self.method in SHAPE_FAMILY else ())
+        self.automatic = self._automatic()
+        typed = self._typed(tab.byHand.get(self.key, {}))
+        self.edits = {}
+        left = QtWidgets.QVBoxLayout()
+        across = '2theta' if flatPanel.CYLINDER else 'gamma'
+        for title, names in (('centre', ('a3', 'angle', 'height')), ('size of the region', ('a3Half', 'peakSigmas')),
+                             ('background', ('background', 'shellSigmas'))):
+            group = QtWidgets.QGroupBox(title)
+            form = QtWidgets.QFormLayout(group)
+            for name in names:
+                label, tip = [(l, t) for n, l, t in self.BOXES if n == name][0]
+                edit = QtWidgets.QLineEdit(typed.get(name, ''))
+                edit.setPlaceholderText(self.automatic.get(name, ''))
+                edit.setToolTip(tip + '\nEmpty: automatic, the value shown greyed.')
+                edit.setMaximumWidth(110)
+                self.edits[name] = edit
+                form.addRow(label % across if '%s' in label else label, edit)
+                if name not in self.used:
+                    edit.setVisible(False)
+                    form.labelForField(edit).setVisible(False)
+            group.setVisible(any(name in self.used for name in names))
+            left.addWidget(group)
+        if self.method == 'ellipsoid':
+            left.addWidget(QtWidgets.QLabel('The ellipsoid takes the centre only:\nits size is the radii of Settings.'))
+        left.addStretch(1)
+        self.canvas = Canvas(self, 6.5, 5.0)
+        self.canvas.canvas.mpl_connect('button_press_event', self._clicked)
+        self.numbers = QtWidgets.QLabel()
+        self.numbers.setFont(monospace())
+        self.numbers.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        right = QtWidgets.QVBoxLayout()
+        right.addWidget(self.canvas, 1)
+        right.addWidget(self.numbers)
+        body = QtWidgets.QHBoxLayout()
+        body.addLayout(left)
+        body.addLayout(right, 1)
+        self.previewButton = QtWidgets.QPushButton('Preview')
+        self.previewButton.setToolTip('Integrate with what is typed and show it, before (grey) and after (in colour);\n'
+                                      'nothing is kept.')
+        self.applyButton = QtWidgets.QPushButton('Apply')
+        self.applyButton.setToolTip('Keep what is typed for this reflection, in every file, integrate again and close.')
+        self.resetButton = QtWidgets.QPushButton('Reset this reflection')
+        self.resetButton.setToolTip('Back to automatic for this reflection; integrate again and close.')
+        self.resetButton.setEnabled(self.key in tab.byHand)
+        self.cancelButton = QtWidgets.QPushButton('Cancel')
+        self.previewButton.clicked.connect(self.preview)
+        self.applyButton.clicked.connect(self.apply)
+        self.resetButton.clicked.connect(self.reset)
+        self.cancelButton.clicked.connect(self.reject)
+        for button in (self.applyButton, self.resetButton, self.cancelButton):
+            button.setAutoDefault(False)
+        self.previewButton.setDefault(True)
+        buttons = QtWidgets.QHBoxLayout()
+        for button in (self.previewButton, self.applyButton, self.resetButton):
+            buttons.addWidget(button)
+        buttons.addStretch(1)
+        buttons.addWidget(self.cancelButton)
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.addLayout(body, 1)
+        outer.addLayout(buttons)
+        self.resize(1050, 660)
+        self._draw()
+
+    def _automatic(self):
+        """The values the integration took for this reflection, greyed in the empty boxes."""
+        region = self.before.get('region') or {}
+        centre = region.get('centre')
+        automatic = {}
+        if centre is not None:
+            automatic.update(a3='%.3f' % centre[0], angle='%.3f' % np.degrees(centre[1]), height='%.2f' % (1e3 * centre[2]))
+        half = self.before.get('a3HalfWidth') or (region.get('halves') or [None])[0]
+        if half:
+            automatic['a3Half'] = '%.3f' % half
+        automatic['background'] = '%g' % Integration.BACKGROUND
+        automatic['peakSigmas'] = '%g' % self.tab.region.get('peakSigmas', Integration.SHAPE_PEAK)
+        automatic['shellSigmas'] = '%g' % self.tab.region.get('shellSigmas', Integration.SHAPE_SHELL)
+        return automatic
+
+    @staticmethod
+    def _typed(entry):
+        """An entry of byHand as the text of the boxes."""
+        typed = {}
+        for name, value, factor in zip(('a3', 'angle', 'height'), entry.get('centre') or (None, None, None), (1.0, 1.0, 1e3)):
+            if value is not None:
+                typed[name] = '%.10g' % (value * factor)
+        for name in ('a3Half', 'background', 'peakSigmas', 'shellSigmas'):
+            if entry.get(name) is not None:
+                typed[name] = '%.10g' % entry[name]
+        return typed
+
+    def setting(self):
+        """What the boxes say, as an entry of byHand ({} when every box is empty); ValueError that names the box."""
+        values = {}
+        for name in self.used:
+            text = self.edits[name].text().strip()
+            if not text:
+                continue
+            label = [l for n, l, _t in self.BOXES if n == name][0].replace(' (%s', '').replace('%s', 'angle')
+            try:
+                value = float(text)
+            except ValueError:
+                raise ValueError('"%s" is not a number (%s).' % (text, label))
+            if not np.isfinite(value) or (name in ('a3Half', 'peakSigmas', 'shellSigmas') and value <= 0) \
+                    or (name == 'background' and value < 0):
+                raise ValueError('%s cannot be %s.' % (label, text))
+            values[name] = value
+        entry = {}
+        centre = (values.get('a3'), values.get('angle'), None if values.get('height') is None else 1e-3 * values['height'])
+        if any(v is not None for v in centre):
+            entry['centre'] = centre
+        for name in ('a3Half', 'background', 'peakSigmas', 'shellSigmas'):
+            if name in values:
+                entry[name] = values[name]
+        if 'peakSigmas' in entry or 'shellSigmas' in entry:
+            peak = entry.get('peakSigmas', float(self.automatic['peakSigmas']))
+            if entry.get('shellSigmas', float(self.automatic['shellSigmas'])) <= peak:
+                raise ValueError('The shell must reach beyond the peak (%g sd).' % peak)
+        return entry
+
+    def _integrated(self, entry):
+        """This reflection integrated with `entry` set by hand, in the files of its row, with the whole list as the table
+        was made (the others are what a window is drawn in against and where a weak spot takes its shape from)."""
+        tab = self.tab
+        byHand = dict(tab.byHand)
+        if entry:
+            byHand[self.key] = entry
+        else:
+            byHand.pop(self.key, None)
+        indices = sorted(set(r['fileIndex'] for r in self.row['behind'] if r.get('fileIndex') is not None and not r.get('stitched')))
+        files = [tab.main.ds[i] for i in indices] or list(tab.main.ds)
+        region = dict(tab.region, byHand=byHand or None)
+        for result in Integration.integrate(files, tab.ub, tab.hkls, method=self.method, shell=tab.shell.value(),
+                                            centring=tab.main.ubTab.centring.currentText(), stitch=False, **region):
+            if Integration._key(result['hkl']) == self.key:
+                result = dict(result, intensity=result['intensity'] * tab.scale, sigma=result['sigma'] * tab.scale)
+                return result, result.get('source') or files[result['fileIndex']]
+        return None, None
+
+    def preview(self):
+        try:
+            entry = self.setting()
+        except ValueError as error:
+            errorBox(self, APP_NAME, str(error))
+            return
+        try:
+            with Busy(self.tab.main, 'integrating %s by hand' % self.windowTitle().split('  ')[0]):
+                self.after, self.afterScan = self._integrated(entry)
+        except Exception:
+            reportException(self, 'Preview')
+            return
+        self._draw()
+
+    def apply(self):
+        try:
+            entry = self.setting()
+        except ValueError as error:
+            errorBox(self, APP_NAME, str(error))
+            return
+        if entry:
+            self.tab.byHand[self.key] = entry
+        else:
+            self.tab.byHand.pop(self.key, None)
+        self._again()
+
+    def reset(self):
+        self.tab.byHand.pop(self.key, None)
+        self._again()
+
+    def _again(self):
+        self.accept()
+        self.tab.integrate()
+        self.tab._selectKey(self.key)
+
+    def _says(self, result):
+        if result is None:
+            return '(not integrated)'
+        return 'I = %.5g +- %.2g   %s' % (result['intensity'], result['sigma'], ', '.join(Integration.flags(result)) or 'no flags')
+
+    def _draw(self):
+        """Top: the counts of the pictures against A3, before (grey) and after (in colour), with the A3 window of each.
+        Under it the three pictures of the region (after, or before until Preview), the region before in grey."""
+        tab = self.tab
+        figure = self.canvas.figure
+        figure.clear()
+        try:
+            figure.set_layout_engine('none')
+        except AttributeError:                                 # matplotlib < 3.6
+            figure.set_constrained_layout(False)
+        self.clickAxes = {}
+        views = {}
+        for name, result, scan in (('before', self.before, self.beforeScan), ('after', self.after, self.afterScan)):
+            if result is not None and scan is not None:
+                try:
+                    views[name] = Integration.regionImages(scan, result, solidAngle=tab.region['solidAngle'])
+                except Exception:
+                    views[name] = None
+        grid = figure.add_gridspec(2, 3, height_ratios=[1.0, 1.2], hspace=0.5, wspace=0.4,
+                                   left=0.09, right=0.985, top=0.97, bottom=0.1)
+        top = figure.add_subplot(grid[0, :])
+        self.clickAxes[top] = ('a3', None)
+        for name, result, colour in (('before', self.before, '0.55'), ('after', self.after, 'C0')):
+            view = views.get(name)
+            if view is None:
+                continue
+            counts = np.nansum(np.asarray(view['a3TwoTheta'], dtype=float), axis=1) * tab.scale
+            top.plot(np.asarray(view['a3']), counts, 'o-', ms=3.0, lw=1.0, mfc='white', color=colour, label=name)
+            region = result.get('region') or {}
+            half = result.get('a3HalfWidth') or (region.get('halves') or [None])[0]
+            if region.get('centre') is not None and half:
+                top.axvspan(region['centre'][0] - half, region['centre'][0] + half, color=colour, alpha=0.15, lw=0)
+        top.set_xlabel('A3 (deg)', fontsize=8)
+        top.set_ylabel('counts in the pictures', fontsize=8)
+        top.tick_params(labelsize=7)
+        if top.get_legend_handles_labels()[0]:
+            top.legend(fontsize=7, loc='upper right')
+        shown = views.get('after') or views.get('before')
+        if shown is not None:
+            axes = [figure.add_subplot(grid[1, i]) for i in range(3)]
+            tab._drawRegion(axes, shown, clickAxes=self.clickAxes)
+            if views.get('after') is not None and views.get('before') is not None:
+                for ax, panel in zip(axes, ('detector', 'a3TwoTheta', 'a3Height')):
+                    for px, py, kind in views['before']['outlines'][panel]:
+                        ax.plot(px, py, color='0.6', lw=0.9, ls='-' if kind == 'peak' else '--')
+        self.canvas.draw()
+        self.numbers.setText('before: %s\nafter:  %s' % (self._says(self.before), self._says(self.after) if self.after
+                                                          is not None else 'press Preview'))
+
+    def _clicked(self, event):
+        """A click in a picture puts the two coordinates it shows in the boxes, one in the rocking curve the A3."""
+        names = self.clickAxes.get(event.inaxes)
+        if names is None or event.xdata is None or (self.canvas.toolbar is not None and self.canvas.toolbar.mode):
+            return
+        centre = (self.before.get('region') or {}).get('centre') or (0.0, 0.0, 0.0)
+        side = -1.0 if centre[1] < 0 else 1.0
+        for name, value in zip(names, (event.xdata, event.ydata)):
+            if name == 'a3':
+                self.edits['a3'].setText('%.4f' % value)
+            elif name == 'twoTheta':
+                self.edits['angle'].setText('%.4f' % (side * value))
+            elif name == 'height':
+                self.edits['height'].setText('%.3f' % value)
+
 
 class IntegrateTab(QtWidgets.QWidget):
     """Integrated intensities of a list of reflections.
@@ -3490,7 +4272,7 @@ class IntegrateTab(QtWidgets.QWidget):
         self.curves = []
         self.summary = []
         self.ub = None
-        self.region = {}
+        self.region, self.centring = {}, 'P'
         self._build()
         self.showCount()
 
@@ -3556,10 +4338,11 @@ class IntegrateTab(QtWidgets.QWidget):
         if not flatPanel.CYLINDER:      # (ZEBRA) the region from the spot's own shape, and a 3D Gaussian
             for name, text, tip in (
                     ('shape', 'shape', 'An ellipsoid of the spot\'s own shape, tilted as the spot is: 3 standard deviations\n'
-                                       'of it, from its moments in A3, row and column.  The background is the mean of the\n'
-                                       'shell out to 4.5.  Weak reflections take the shape of the strong ones round them on\n'
-                                       'the panel, not their own, so that they are not biased.  The sum is divided by the\n'
-                                       'share of a Gaussian spot it holds (0.958).  The default on ZEBRA.\n'
+                                       'of it, from its moments in A3, row and column; along A3 at least 4.5 and 2.5 steps.\n'
+                                       'The background is the mean of the shell out to 4.5.  Weak reflections take the\n'
+                                       'shape of the strong ones round them on the panel, not their own, so that they are\n'
+                                       'not biased.  The sum is divided by the share of a Gaussian spot it holds\n'
+                                       '(0.958).  The default on ZEBRA.\n'
                                        'The error: for a strong spot that sets its own region it is about 18 % too\n'
                                        'small (the region follows the noise; forward model), not corrected.  That of\n'
                                        'the 3D Gaussian is right.  The 3 and 4.5 are settings.'),
@@ -3575,6 +4358,7 @@ class IntegrateTab(QtWidgets.QWidget):
             # Settings, "other methods", in the same group of buttons
             for name in ('shape', 'gaussian', 'intArea'):
                 row.addWidget(self.methodButtons[name])
+        self.methodRow = row            # 'all methods' goes here too
         row.addStretch(1)
         grid.addLayout(row, 1, 0)
         self.methodButtons[Integration.defaultMethod()].setChecked(True)
@@ -3644,6 +4428,23 @@ class IntegrateTab(QtWidgets.QWidget):
             self.solidAngleBox.setToolTip('ZEBRA: the files have no detector normalisation, so there is no solid angle to put\n'
                                           'back: the counts of the pixels are summed as they are.')
         form.addRow(self.solidAngleBox)
+        # by default every region is centred on its peak, found, or where the UB refitted to the peaks
+        # found puts it; this tick keeps every region where the UB predicts it
+        self.ubPositionsBox = QtWidgets.QCheckBox('use UB positions')
+        self.ubPositionsBox.setToolTip('Off (the default): the peak of every reflection is looked for and its region centred\n'
+                                       'there; the strong peaks found refit the UB, which places the reflections not found.\n'
+                                       'On: every region where the UB predicts it, with no search at all. On DMC that is how it\n'
+                                       'integrated before; ZEBRA searched round every prediction before, so there the default\n'
+                                       'is the one close to the old way.  The table says where each centre came from, and the\n'
+                                       'report when the strong spots sit off the UB.')
+        self.ubPositionsBox.setChecked(False)
+        form.addRow(self.ubPositionsBox)
+        # what is set by hand for single reflections in the pop-up "this reflection...": all forgotten
+        self.clearByHandButton = QtWidgets.QPushButton('clear all set by hand')
+        self.clearByHandButton.setToolTip('Forget what was set by hand for single reflections (their centre, the size of\n'
+                                          'their region and its background) and integrate again.')
+        self.clearByHandButton.clicked.connect(self.clearByHand)
+        form.addRow(self.clearByHandButton)
         self.settingsButton = QtWidgets.QPushButton('Settings...')
         self.settingsButton.setToolTip('The region round a reflection (radial, transverse, vertical, in 1/AA), the shell\n'
                                        'of the ellipsoid and the solid angle.  The defaults suit most data.')
@@ -3684,20 +4485,25 @@ class IntegrateTab(QtWidgets.QWidget):
                                         'wide.  Where a reflection has become too weak to say, they take\n'
                                         'that from the same reflection in the reference file (lowest or\n'
                                         'highest temperature or field) instead of from the prediction.\n'
+                                        'shape and 3D Gaussian (ZEBRA) take the shape and place of a\n'
+                                        'reflection that is not strong from the same reflection where it\n'
+                                        'is strong in the reference file, before that of its neighbours.\n'
                                         'box and ellipsoid use a fixed region and do not need it.')
         self.seriesShow = QtWidgets.QComboBox()
         self.seriesShow.addItems(['plot I', 'plot F2', 'plot centre', 'plot width'])
         self.seriesShow.currentIndexChanged.connect(self._replot)
         self.allMethodsBox = QtWidgets.QCheckBox('all methods')
-        self.allMethodsBox.setToolTip('Integrate the series with every method and plot them together for the\n'
-                                      'selected reflection, to see what the choice of method does.  The\n'
-                                      'table shows the method chosen above.  %s times the time.'
-                                      % ('Five' if flatPanel.CYLINDER else 'Seven'))
+        self.allMethodsBox.setToolTip('Integrate with every method, to see what the choice of method does.  The\n'
+                                      'table shows the method chosen; the tab "compare methods" beside the\n'
+                                      'report, shown when it is done, has every method against the chosen one\n'
+                                      'for each reflection, and a series plots them together for the selected\n'
+                                      'reflection.  %s times the time.' % ('Five' if flatPanel.CYLINDER else 'Seven'))
+        self.methodRow.insertWidget(self.methodRow.count() - 1, self.allMethodsBox)
         row = QtWidgets.QHBoxLayout()
         row.addWidget(self.mergeBox)
         row.addWidget(self.skipBox)
         row.addSpacing(20)
-        for w in (self.seriesBox, self.seriesAlong, self.seriesReference, self.seriesShow, self.allMethodsBox):
+        for w in (self.seriesBox, self.seriesAlong, self.seriesReference, self.seriesShow):
             row.addWidget(w)
         row.addStretch(1)
         grid.addLayout(row, 3, 0)
@@ -3711,36 +4517,30 @@ class IntegrateTab(QtWidgets.QWidget):
                                   'satellites close together), draw the window in to just under half the\n'
                                   'distance, and take the background from the other side.  Such rows are\n'
                                   'marked "narrowed".  Not for the ellipsoid.')
-        self.a3Half = spin(0.5, 0.01, 30.0, 0.05, 3, 80)
-        self.a3Half.setToolTip('Half-width in A3 (degrees) of the peak window of the reflection that is\n'
-                               'selected in the table, instead of the one the region gives.')
-        self.a3SetButton = QtWidgets.QPushButton('set for selected')
-        self.a3SetButton.setToolTip('Use this A3 half-width for the selected reflection (in every file) and\n'
-                                    'integrate again.')
-        self.a3SetButton.clicked.connect(self.setA3Width)
-        self.a3ClearButton = QtWidgets.QPushButton('clear')
-        self.a3ClearButton.setToolTip('Forget the A3 half-widths and the centres set for single reflections and\n'
-                                      'integrate again.')
-        self.a3ClearButton.clicked.connect(self.clearA3Widths)
-        self.a3Widths = {}
-        self.centreButton = QtWidgets.QPushButton('set centre by hand (click)')
-        self.centreButton.setCheckable(True)
-        self.centreButton.setToolTip('For data that show a reflection beside its prediction.  While pressed, a\n'
-                                     'click in the rocking curve of the selected reflection puts its A3 centre\n'
-                                     'there, and a click in one of the pictures under it the two coordinates\n'
-                                     'that picture shows; then it integrates again.  Esc or a second press ends\n'
-                                     'it; "clear" forgets the centres.  Not for the ellipsoid.')
-        self.centres = {}
-        escape = QtWidgets.QShortcut(QtGui.QKeySequence(QtCore.Qt.Key_Escape), self)
-        escape.setContext(QtCore.Qt.WidgetWithChildrenShortcut)
-        escape.activated.connect(lambda: self.centreButton.setChecked(False))
+        # a tick, on as the library's default
+        self.splitPeaksBox = QtWidgets.QCheckBox('split peaks')
+        self.splitPeaksBox.setChecked(Integration.SPLIT_PEAKS)
+        self.splitPeaksBox.setToolTip('A second maximum in the region of a reflection that no predicted reflection explains\n'
+                                      '(a split spot, a second grain) is added to it, and the row is flagged secondMaximum\n'
+                                      'with the share and the offset of that part.  Where a reflection of the list, or a\n'
+                                      'satellite of the propagation vector on the Sample tab, is predicted there, it stays\n'
+                                      'that reflection; where one is predicted near, the row is only flagged.  A hkl that is\n'
+                                      'not integer is only flagged when no propagation vector is typed (type 0 0 0 for none).')
+        # one reflection set by hand: its centre, the size of its
+        # region and its background, in a pop-up; the A3 half-width and the centre button of this row went into it
+        self.byHand = {}
+        self.byHandDialog = None
+        self.byHandButton = QtWidgets.QPushButton('this reflection...')
+        self.byHandButton.setToolTip('Set the selected reflection by hand: its centre (typed, or clicked in its pictures),\n'
+                                     'the size of its region and its background, the automatic values shown greyed.\n'
+                                     'Preview shows the number before and after; Apply keeps it for that reflection in\n'
+                                     'every file.  A right-click on a row opens it too.')
+        self.byHandButton.clicked.connect(self.openByHand)
         row = QtWidgets.QHBoxLayout()
         row.addWidget(self.narrowBox)
+        row.addWidget(self.splitPeaksBox)
         row.addSpacing(20)
-        row.addWidget(pair('A3 half-width (deg)', self.a3Half))
-        row.addWidget(self.a3SetButton)
-        row.addWidget(self.a3ClearButton)
-        row.addWidget(self.centreButton)
+        row.addWidget(self.byHandButton)
         self.compareButton = QtWidgets.QPushButton('every method on selected')
         self.compareButton.setToolTip('Integrate the selected reflection with all %s methods and list the\n'
                                       'results in the report, to see what the choice of method does.'
@@ -3770,6 +4570,9 @@ class IntegrateTab(QtWidgets.QWidget):
         outer.addWidget(box)
 
         self.columns = self.COLUMNS + ([] if flatPanel.CYLINDER else ['shift (A3 row col)'])     # (ZEBRA) the search
+        # where the centre came from, and (shape, gaussian) 'trimmed', the share of the spot given to an overlapping
+        # neighbour
+        self.columns += ['centre from'] + ([] if flatPanel.CYLINDER else ['trimmed'])
         self.table = QtWidgets.QTableWidget(0, len(self.columns))
         self.table.setHorizontalHeaderLabels(self.columns)
         self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
@@ -3779,20 +4582,40 @@ class IntegrateTab(QtWidgets.QWidget):
         self.table.setToolTip('I is the integrated intensity, F2 = I / Lorentz.  Select a row\n'
                               'to see its rocking curve.\n\n'
                               'Double-click a row to see that reflection in the 3D viewer, if\n'
-                              'one is open.')
+                              'one is open.\n\n'
+                              'Right-click a row to set that reflection by hand.')
         self.table.cellDoubleClicked.connect(self.showInViewer)
+        self.table.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._rightClick)
         self.table.itemSelectionChanged.connect(self._replot)
         self.canvas = Canvas(self, 5.0, 3.5)
-        self.canvas.canvas.mpl_connect('button_press_event', self._centreClick)
 
         self.report = QtWidgets.QPlainTextEdit()
         self.report.setReadOnly(True)
         self.report.setFont(monospace())
         self.report.setLineWrapMode(QtWidgets.QPlainTextEdit.NoWrap)
+        # beside the report, every method against the chosen one: shown by itself
+        # after an all-methods run and after 'every method on selected'
+        self.comparePage = QtWidgets.QWidget()
+        compare = QtWidgets.QVBoxLayout(self.comparePage)
+        compare.setContentsMargins(0, 0, 0, 0)
+        self.compareTable = QtWidgets.QTableWidget(0, 0)
+        self.compareTable.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.compareTable.verticalHeader().setVisible(False)
+        self.compareTable.setToolTip('Every method on each reflection: I, sigma, and I over the I of the method\n'
+                                     'chosen.  The plot under it shows those ratios.')
+        self.compareCanvas = Canvas(self, 4.0, 2.2)
+        compare.addWidget(self.compareTable, 1)
+        compare.addWidget(self.compareCanvas, 1)
+        self.reportPage = self.report
+        self.reportTabs = QtWidgets.QTabWidget()
+        self.reportTabs.addTab(self.report, 'report')
+        self.reportTabs.addTab(self.comparePage, 'compare methods')
+        self.byMethod = {}
         # the table needs the whole width; the curve and the report share the rest
         below = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
         below.addWidget(self.canvas)
-        below.addWidget(self.report)
+        below.addWidget(self.reportTabs)
         below.setSizes([950, 450])
         split = QtWidgets.QSplitter(QtCore.Qt.Vertical)
         split.addWidget(self.table)
@@ -3811,6 +4634,101 @@ class IntegrateTab(QtWidgets.QWidget):
     def method(self):
         return [name for name, w in self.methodButtons.items() if w.isChecked()][0]
 
+    def _inWorker(self, job, text):
+        """`job(progress, stop)` in a worker thread under a progress dialog with Stop, the window drawing meanwhile
+        (on the GUI thread 'shape' held the window). The dialog is modal to
+        the window, so nothing else is changed while it runs. Returns (what job gave, whether it was stopped, (n, N,
+        method) where it came to), or None after the crash box."""
+        worker = IntegrateWorker(job)
+        thread = QtCore.QThread(self)
+        worker.moveToThread(thread)
+        dialog = QtWidgets.QProgressDialog(text, 'Stop', 0, 0, self)
+        dialog.setWindowTitle(APP_NAME)
+        dialog.setWindowModality(QtCore.Qt.WindowModal)
+        dialog.setMinimumDuration(300)
+        dialog.setAutoClose(False)
+        dialog.setAutoReset(False)
+        dialog.canceled.connect(self.stopIntegration)
+        self._progressDialog, self._worker = dialog, worker
+        worker.progress.connect(self._integrationProgress)
+        loop = QtCore.QEventLoop()
+        worker.finished.connect(loop.quit)
+        thread.started.connect(worker.run)
+        thread.start()
+        loop.exec_()
+        thread.quit()
+        thread.wait()
+        self._progressDialog = self._worker = None
+        dialog.close()
+        dialog.deleteLater()
+        worker.deleteLater()
+        thread.deleteLater()
+        if worker.error is not None:
+            try:
+                raise worker.error
+            except Exception:
+                reportException(self, 'Integration')
+            return None
+        return worker.result, worker.stopped, worker.reached
+
+    def _integrationProgress(self, done, total, name):
+        dialog = getattr(self, '_progressDialog', None)
+        if dialog is not None:
+            dialog.setMaximum(max(total, 1))
+            dialog.setValue(min(done, total))
+            dialog.setLabelText('%s: reflection %d of %d' % (name, done, total))
+
+    def stopIntegration(self):
+        """Stop the integration that runs (Stop of its dialog): no more reflections are begun, the rows done are kept."""
+        worker = getattr(self, '_worker', None)
+        if worker is not None:
+            worker.stop()
+
+    SOURCES = ('peaks', 'reach', 'typed')
+    #: (ZEBRA) the boxes of the Settings pop-up that only ZEBRA has
+    ZEBRA_BOXES = ('peakSigmas', 'shellSigmas', 'searchA3', 'searchPixels')
+
+    def settings(self):
+        """The boxes of the tab and of its Settings pop-up, and the method, for the settings file. Only Load settings...
+        takes the method back (setSettings with method): every start of the window is on shape."""
+        buttons = [self.fromPeaks, self.fromReach, self.fromTyped]
+        saved = {'source': self.SOURCES[buttons.index(self.sourceGroup.checkedButton())],
+                 'typed': self.typedEdit.toPlainText(),
+                 'radial': self.radial.value(), 'transverse': self.transverse.value(), 'vertical': self.vertical.value(),
+                 'shell': self.shell.value(), 'solidAngle': self.solidAngleBox.isChecked(),
+                 'merge': self.mergeBox.isChecked(), 'skipFlagged': self.skipBox.isChecked(), 'method': self.method(),
+                 'ubPositions': self.ubPositionsBox.isChecked()}
+        saved.update((name, getattr(self, name).value()) for name in self.ZEBRA_BOXES if hasattr(self, name))
+        saved['byHand'] = dict(('%g %g %g' % key, dict((name, list(value) if name == 'centre' else value)
+                                                       for name, value in entry.items()))
+                               for key, entry in self.byHand.items())
+        return saved
+
+    def setSettings(self, saved, method=False):
+        """The boxes from the settings file; a key that is missing keeps its value. (ZEBRA) The solid angle stays off
+        where its box is greyed (the files have no detector normalisation). With method (Load settings...), the method
+        of the file too, or the default (shape) when the file has none this window has, as DMC's Load does."""
+        saved = saved if isinstance(saved, dict) else {}
+        if saved.get('source') in self.SOURCES:
+            [self.fromPeaks, self.fromReach, self.fromTyped][self.SOURCES.index(saved['source'])].setChecked(True)
+        if isinstance(saved.get('typed'), str):
+            self.typedEdit.setPlainText(saved['typed'])
+        names = ('radial', 'transverse', 'vertical', 'shell') + tuple(name for name in self.ZEBRA_BOXES if hasattr(self, name))
+        for key in names:
+            if key in saved:
+                box = getattr(self, key)
+                box.setValue(int(round(float(saved[key]))) if isinstance(box, QtWidgets.QSpinBox) else float(saved[key]))
+        for key, box in (('solidAngle', self.solidAngleBox), ('merge', self.mergeBox), ('skipFlagged', self.skipBox),
+                         ('ubPositions', self.ubPositionsBox)):
+            if isinstance(saved.get(key), bool) and box.isEnabled():
+                box.setChecked(saved[key])
+        if isinstance(saved.get('byHand'), dict):
+            self.byHand = _byHandFrom(saved['byHand'])
+        if method:
+            name = saved.get('method')
+            self.methodButtons[name if isinstance(name, str) and name in self.methodButtons
+                               else Integration.defaultMethod()].setChecked(True)
+
     def reflections(self):
         """The hkl asked for, each of them once; None after a complaint."""
         if self.fromTyped.isChecked():
@@ -3821,7 +4739,7 @@ class IntegrateTab(QtWidgets.QWidget):
                     continue
                 try:
                     hkl = [float(Fraction(part)) for part in parts]
-                except (ValueError, ZeroDivisionError):
+                except (ValueError, ZeroDivisionError, OverflowError):
                     hkl = []
                 if len(hkl) != 3:
                     errorBox(self, APP_NAME, 'A reflection needs three numbers, e.g. "1 1 0" or '
@@ -3878,11 +4796,17 @@ class IntegrateTab(QtWidgets.QWidget):
         if miss > 0.015 and not choiceBox(self, APP_NAME, 'The UB misses the checked reflections by %.3f 1/Å (median of %d).\n'
                                           'Refine the UB (with cell) and apply it first?' % (miss, len(found)), 'Integrate anyway', 'Cancel'):
             return
+        if self.main.sampleTab.typedVectors() is None:      # what is typed is no vector: said in a box
+            return
         method = self.method()
+        # the propagation vector of the Sample tab and the tick go wherever the region goes (series, Compare methods): its
+        # satellites are predicted reflections, windows are narrowed against them and kept out of the background map
         region = {'radial': self.radial.value(), 'transverse': self.transverse.value(),
                   'vertical': self.vertical.value(), 'solidAngle': self.solidAngleBox.isChecked(),
-                  'narrow': self.narrowBox.isChecked(), 'a3Widths': dict(self.a3Widths) or None,
-                  'centres': dict(self.centres) or None}
+                  'narrow': self.narrowBox.isChecked(),
+                  'byHand': dict((key, dict(entry)) for key, entry in self.byHand.items()) or None,
+                  'propagation': self.main.ubTab.propagationVector(),
+                  'splitPeaks': self.splitPeaksBox.isChecked(), 'ubPositions': self.ubPositionsBox.isChecked()}
         if not flatPanel.CYLINDER:      # (ZEBRA)
             region.update(peakSigmas=self.peakSigmas.value(), shellSigmas=self.shellSigmas.value(),
                           searchA3=self.searchA3.value(), searchPixels=int(self.searchPixels.value()))
@@ -3894,27 +4818,49 @@ class IntegrateTab(QtWidgets.QWidget):
                 errorBox(self, APP_NAME, 'Type the values first: Files tab, "Series...", along "typed".')
                 return
             along, typed = self.main.series['parameter'], self.main.series['values']
-        byMethod = {}
-        try:
-            with Busy(self.main, 'integrating %d reflections' % len(hkls)):
-                if isSeries:
-                    reference = {0: 'lowest', 1: 'highest', 2: None}[self.seriesReference.currentIndex()]
-                    for name in (self.methods if self.allMethodsBox.isChecked() else (method,)):
-                        byMethod[name] = Integration.series(
-                            ds, ub, hkls, parameter=along, values=typed, method=name,
-                            reference=reference, shell=self.shell.value(),
-                            centring=self.main.ubTab.centring.currentText(), **region)
-                    results = byMethod[method]
-                else:
-                    results = Integration.integrate(ds, ub, hkls, method=method, shell=self.shell.value(),
-                                                    centring=self.main.ubTab.centring.currentText(), **region)
-                    for result in results:
+        # read here: the job runs in a worker thread, where no widget is touched
+        reference = {0: 'lowest', 1: 'highest', 2: None}[self.seriesReference.currentIndex()]
+        # every method, for one file as for a series: the chosen one first
+        names = (method,) + tuple(n for n in self.methods if n != method) if self.allMethodsBox.isChecked() else (method,)
+        shell, centring = self.shell.value(), self.main.ubTab.centring.currentText()
+
+        def job(progress, stop):
+            byMethod = {}
+            if isSeries:
+                for name in names:
+                    if stop():
+                        break
+                    byMethod[name] = Integration.series(
+                        ds, ub, hkls, parameter=along, values=typed, method=name,
+                        reference=reference, shell=shell, centring=centring,
+                        progress=lambda done, total, name=name: progress(done, total, name), stop=stop, **region)
+                results = byMethod.get(method, [])
+            else:
+                for name in names:
+                    if stop() and name != method:
+                        break
+                    found = Integration.integrate(ds, ub, hkls, method=name, shell=shell, centring=centring,
+                                                  progress=lambda done, total, name=name: progress(done, total, name),
+                                                  stop=stop, **region)
+                    for result in found:
                         index = result.get('fileIndex')
                         if index is not None and not result.get('stitched') and 0 <= index < len(ds):
                             result['temperature'] = Integration.parameterOf(ds[index], 'temperature')
                             result['field'] = Integration.parameterOf(ds[index], 'field')
+                    byMethod[name] = found
+                results = byMethod[method]
+                if len(names) == 1:
+                    byMethod = {}
+            return results, byMethod
+        outcome = self._inWorker(job, 'integrating %d reflections' % len(hkls))
+        if outcome is None:
+            return
+        (results, byMethod), stopped, reached = outcome
+        done = set(tuple(np.round(r['hkl'], 4)) for r in results)
+        missing = None
+        if not stopped:
+            try:
                 # why the others are not there
-                done = set(tuple(np.round(r['hkl'], 4)) for r in results)
                 missing = [0, 0, 0]
                 for hkl in hkls:
                     if tuple(np.round(hkl, 4)) in done:
@@ -3922,9 +4868,9 @@ class IntegrateTab(QtWidgets.QWidget):
                     seen = [Integration.predictReflection(df, ub, hkl) for df in ds]
                     missing[2 if any(s['inScan'] for s in seen)
                             else 1 if any(s['reachable'] for s in seen) else 0] += 1
-        except Exception:
-            reportException(self, 'Integration')
-            return
+            except Exception:
+                reportException(self, 'Integration')
+                return
         elapsed = (datetime.datetime.now() - started).total_seconds()
         # counts per monitor of N: intensity and error alike
         self.scale = float(self.main.sampleTab.monitorScale.value())
@@ -3933,22 +4879,25 @@ class IntegrateTab(QtWidgets.QWidget):
                 for name in ('intensity', 'sigma', 'F2', 'sigmaF2', 'background', 'slope'):
                     if row.get(name) is not None:
                         row[name] = row[name] * self.scale
-        self.results, self.ub, self.region = results, ub, region
+        self.results, self.ub, self.region, self.centring = results, ub, region, centring
         self.hkls = [list(h) for h in hkls]
-        self.isSeries, self.seriesByMethod, self.along = isSeries, byMethod, along
+        self.isSeries, self.seriesByMethod, self.along = isSeries, (byMethod if isSeries else {}), along
+        self.byMethod = byMethod
         source = self.sourceGroup.checkedButton().text()
         count = dict((name, sum(1 for r in results if name in Integration.flags(r)))
-                     for name in ('edgeA3', 'edgeDetector', 'masked', 'onRing', 'neighbour', 'badFit', 'noBackground'))
+                     for name in ('edgeA3', 'edgeDetector', 'masked', 'onRing', 'neighbour', 'neighbourInBackground',
+                                  'badFit', 'noBackground'))
         narrowed = sum(1 for r in results if r.get('narrowed'))
         self.summary = [
             'intensities           : counts per monitor of %g' % self.scale,
-            'window drawn in       : %d   (a neighbour kept out; %d set by hand)' % (narrowed, len(self.a3Widths)),
-            'centre by hand        : %d' % len(self.centres),
+            'window drawn in       : %d   (a neighbour kept out)' % narrowed,
+            'set by hand           : %d%s' % (len(self.byHand), self._byHandText()),
             'reflections asked for : %d   (%s)' % (len(hkls), source),
-            'integrated            : %d   (%s; %d results in %d files)' % (len(done), method, len(results), len(ds)),
-            'not reachable         : %d   (at this wavelength)' % missing[0],
-            'outside the scans     : %d' % missing[1],
-            'off the detector      : %d' % missing[2],
+            'integrated            : %d   (%s; %d results in %d files)' % (len(done), method, len(results), len(ds))] + (
+            ['not integrated        : %d   (stopped before them)' % (len(hkls) - len(done))] if stopped else [
+             'not reachable         : %d   (at this wavelength)' % missing[0],
+             'outside the scans     : %d' % missing[1],
+             'off the detector      : %d' % missing[2]]) + [
             'without a measurement : %d   (every pixel masked, or a fit that failed)'
             % sum(1 for r in results if not np.isfinite(r['intensity'])),
             'cut by the scan       : %d   (edgeA3)' % count['edgeA3'],
@@ -3956,10 +4905,31 @@ class IntegrateTab(QtWidgets.QWidget):
             'partly masked         : %d   (masked)' % count['masked'],
             'on a powder line      : %d   (onRing)' % count['onRing'],
             'neighbour in region   : %d   (neighbour)' % count['neighbour'],
+            'neighbour in background: %d   (neighbourInBackground; kept by skip flagged)' % count['neighbourInBackground'],
             'time                  : %.2f s' % elapsed]
+        # every method run: a large gap between box and shape named
+        # the strong spots of a file off their predictions by more than their width
+        offUB = Integration.ubOffsetMessage(results)
+        if offUB:
+            self.summary.insert(-1, 'UB                    : ' + offUB)
+        gap = Integration.methodGap(byMethod) if byMethod else None
+        if gap is not None and gap['large']:
+            self.summary.insert(-1, 'box / shape           : %.2f   (median of %d strong reflections%s: the spots reach well '
+                                'beyond the box - streaks, stacking faults, or a UB off the spots? The box counts the '
+                                'core of a spot, shape all of it)'
+                                % (gap['ratio'], gap['count'], '' if gap['gaussian'] is None
+                                   else '; gaussian / shape %.2f' % gap['gaussian']))
+        # the box family's windows widened to elongated spots, named with the axis and the factor
+        elongated = Integration.elongatedMessage(byMethod.get('box', results) if byMethod else results)
+        if elongated:
+            self.summary.insert(-1, 'elongated spots       : ' + elongated)
         if method in ('profile', 'intArea', 'gaussian'):
             self.summary.insert(-1, 'bad fit               : %d   (badFit)' % count['badFit'])
+        fallback = ''
         if not flatPanel.CYLINDER:      # (ZEBRA)
+            fallback = Integration.fullBoxMessage(byMethod.get('adaptive', []) if byMethod else results)
+            if fallback:
+                self.summary.insert(-1, 'full box              : ' + fallback)
             self.summary.insert(-1, 'no background         : %d   (noBackground: the window is wider than the scan)'
                                 % count['noBackground'])
             searched = [sum(1 for r in results if r.get(name)) for name in ('moved', 'peakNotFound', 'twoPeaks')]
@@ -3982,9 +4952,60 @@ class IntegrateTab(QtWidgets.QWidget):
             if len(values) < len(ds):
                 self.summary.insert(2, '   NOTE: %d files share a %s; they are plotted at the same place'
                                     % (len(ds) - len(values), self.along))
+        if stopped:
+            self.summary.insert(0, 'STOPPED               : at reflection %d of %d (%s); the rows done are kept'
+                                % reached)
         self.report.setPlainText('\n'.join(self.summary))
         self._fillTable()
-        self.statusMessage.emit('%d of %d reflections integrated' % (len(done), len(hkls)))
+        if len(byMethod) > 1:
+            self._fillCompare(byMethod, method)
+            self.reportTabs.setCurrentWidget(self.comparePage)
+        else:
+            self.reportTabs.setCurrentWidget(self.reportPage)
+        self.statusMessage.emit('%d of %d reflections integrated' % (len(done), len(hkls)) + ('; ' + fallback if fallback else ''))
+
+    def _fillCompare(self, byMethod, chosen):
+        """The tab 'compare methods': per reflection (and file) I, sigma and I over the chosen method's I of every method,
+        and those ratios plotted, the selected reflection marked."""
+        names = [chosen] + [n for n in self.methods if n != chosen and n in byMethod]
+
+        def keyOf(r):
+            return tuple(np.round(r['hkl'], 4)), r.get('fileIndex'), r.get('x')
+        found = dict((name, dict((keyOf(r), r) for r in byMethod[name])) for name in names)
+        keys = [keyOf(r) for r in byMethod[chosen]]
+        heads = ['h k l', 'file'] + [h % name for name in names for h in ('%s I', '%s sigma', '%%s / %s' % chosen)]
+        table = self.compareTable
+        table.clear()
+        table.setColumnCount(len(heads))
+        table.setRowCount(len(keys))
+        table.setHorizontalHeaderLabels(heads)
+        ratios = dict((name, []) for name in names)
+        for i, key in enumerate(keys):
+            first = found[chosen][key]
+            values = ['%g %g %g' % tuple(round(float(v), 4) + 0.0 for v in key[0]),
+                      os.path.basename(str(first.get('file', '')))]
+            for name in names:
+                r = found[name].get(key)
+                value = np.nan if r is None else float(r['intensity'])
+                sigma = np.nan if r is None else float(r['sigma'])
+                ratio = value / float(first['intensity']) if first['intensity'] else np.nan
+                ratios[name].append(ratio)
+                values += ['%.6g' % value, '%.4g' % sigma, '%.4f' % ratio]
+            for j, text in enumerate(values):
+                table.setItem(i, j, QtWidgets.QTableWidgetItem(text))
+        table.resizeColumnsToContents()
+        self.compareCanvas.clear()
+        ax = self.compareCanvas.figure.add_subplot(111)
+        x = np.arange(len(keys))
+        for k, name in enumerate(names):
+            ax.plot(x, ratios[name], 'o' if name == chosen else 'os^vDx+'[k % 7], ms=4, mfc='none' if name != chosen else None,
+                    ls='none', label=name)
+        ax.axhline(1.0, color='0.6', lw=0.8, zorder=0)
+        ax.set_xlabel('reflection (row of the table)')
+        ax.set_ylabel('I / I(%s)' % chosen)
+        ax.legend(fontsize=7, ncol=min(len(names), 4))
+        self.compareCanvas.figure.tight_layout()
+        self.compareCanvas.draw()
 
     def _rows(self):
         """What the table shows: the results as they are, or merged over the
@@ -4009,6 +5030,8 @@ class IntegrateTab(QtWidgets.QWidget):
                        masked=max(r['masked'] for r in behind),
                        onRing=([r['onRing'] for r in behind if r['onRing']] + [''])[0],
                        neighbour=([r['neighbour'] for r in behind if r['neighbour'] is not None] + [None])[0],
+                       neighbourInBackground=([r.get('neighbourInBackground') for r in behind
+                                               if r.get('neighbourInBackground') is not None] + [None])[0],
                        badFit=any(r['badFit'] for r in behind) or None,
                        moved=any(r.get('moved') for r in behind), twoPeaks=any(r.get('twoPeaks') for r in behind),
                        peakNotFound=any(r.get('peakNotFound') for r in behind),
@@ -4020,7 +5043,7 @@ class IntegrateTab(QtWidgets.QWidget):
 
     def _flagText(self, row):
         names = Integration.flags(row) + (['narrowed'] if row.get('narrowed') else [])
-        names += ['centre by hand'] if any(r.get('centreByHand') for r in row['behind']) else []
+        names += ['by hand'] if any(r.get('byHand') or r.get('centreByHand') for r in row['behind']) else []
         if len(row['behind']) > 1:
             names.append('chi2 between files %.2f' % row['chi2'])
         elif row['behind'][0].get('chi2') is not None:
@@ -4050,6 +5073,10 @@ class IntegrateTab(QtWidgets.QWidget):
             if not flatPanel.CYLINDER:      # (ZEBRA) where the region was moved to, from the prediction
                 shift = row.get('shift')
                 values.append(('' if shift is None else '%+.2f  %+.1f  %+.1f' % tuple(shift), None))
+            values.append((row.get('centreFrom') or '', None))
+            if not flatPanel.CYLINDER:      # (ZEBRA) ellipsoid, box, shape and gaussian; none for the others
+                trimmed = row.get('trimmed')
+                values.append((None if trimmed is None or not np.isfinite(trimmed) else trimmed, '%.3f'))
             for column, (value, fmt) in enumerate(values):
                 if fmt is None:
                     item = QtWidgets.QTableWidgetItem(value)
@@ -4086,8 +5113,12 @@ class IntegrateTab(QtWidgets.QWidget):
         try:
             for result in row['behind']:
                 scan = result.get('source') or ds[result['fileIndex']]
+                # with the centring, the propagation vector and the tick 'narrow' integrated with: the window is drawn in
+                # and the other reflections' windows are left out of the background ends as they were of the box
                 curve = Integration.rockingCurve(
-                    scan, self.ub, result['hkl'], details=True,
+                    scan, self.ub, result['hkl'], details=True, centring=self.centring,
+                    propagation=self.region.get('propagation'), narrow=self.region.get('narrow', True),
+                    trim=result.get('method') == 'box', others=getattr(self, 'hkls', None), region=result.get('region'),
                     **dict((name, self.region[name]) for name in ('radial', 'transverse', 'vertical', 'solidAngle')))
                 if curve is not None:
                     a3, profile, sigma, window = curve
@@ -4188,13 +5219,22 @@ the dashed part flat.</li>
 <li>Spot cut by the outline: make the radius larger (radial and transverse: 2&theta; and A3;
 vertical: height).</li>
 <li>A neighbour or a ring inside: make the radius smaller, tick <i>keep neighbours out</i>, or set
-an A3 half-width for this reflection.</li>
+an A3 half-width for this reflection (<i>this reflection...</i>, or a right-click on its row).</li>
 <li>Background not flat, or taken on a neighbour: the box and adaptive numbers are off; look at
 intArea or set the A3 half-width.</li>
 <li>Peak not Gaussian (the black curve misses the points): do not use profile.</li>
 </ul>
-<p><b>every method on selected</b> lists the selected reflection with all five methods. Where they
-agree within their errors the choice does not matter.</p>
+<p><b>all methods</b>, beside the methods, integrates every reflection with every method; the table keeps the method
+chosen, and the tab <b>compare methods</b> beside the report, shown when it is done, has I, sigma and I over that of the
+chosen method for each reflection and each method, with a plot of those ratios. <b>every method on selected</b> does the
+same for the selected reflection only. Where they agree within their errors the choice does not matter.</p>
+<p><b>this reflection...</b> (or a right-click on a row) opens a pop-up for the selected reflection: its centre (A3, the
+angle across the detector and the height; a click in its pictures puts them there), the size of its region (the A3
+half-width for box, adaptive, profile and intArea; the peak in standard deviations for shape and the 3D Gaussian) and its
+background. An empty box is automatic; the automatic value is shown greyed in it. <b>Preview</b> integrates with what is
+typed and keeps nothing, <b>Apply</b> keeps it for that reflection in every file, <b>Reset this reflection</b> goes back to
+automatic. The row then says <b>by hand</b>, which alone does not drop it with skip flagged; an exported table lists what
+was set. Settings..., <i>clear all set by hand</i>, forgets it all.</p>
 """
 
     #: (ZEBRA) what the help says of the two methods of the flat panel
@@ -4209,27 +5249,34 @@ spot itself.</p>
 <ul>
 <li><b>shape</b> (the default on ZEBRA): the moments of the spot above its background give its centre and covariance,
 tilted as the spot is (a streak in A3 against height is a tilted ellipse). The peak is everything within 3 standard
-deviations of it, the background the mean of the shell from 3 to 4.5. The sum is divided by the share of a Gaussian spot
-of that shape it holds, 0.958 for a whole one. Only reflections with I/sigma above 20 whose shape settles use their own;
+deviations of it, the background the mean of the shell from 3 to 4.5. Along A3 the region reaches at least 4.5 standard
+deviations and 2.5 scan steps to each side: the tails of real spots reach about 4.5 in A3, and those of a spot narrower
+than the step lie on the steps beyond 3. The sum is divided by the share of a Gaussian spot of the spot's own shape it
+holds, 0.958 for a whole one within 3. Only reflections with I/sigma above 20 whose shape settles use their own;
 the others take the shape of the strong ones round them on the panel, so that a weak one is not drawn to its own noise.
 Without any strong one the region is the ellipsoid of the radii, summed as it is.</li>
-<li><b>3D Gaussian</b>: a tilted Gaussian on a flat background fitted to everything within 4.5 standard deviations;
-the intensity is its volume. Strong reflections are fitted free, weak ones with the shape of the strong ones held.</li>
+<li><b>3D Gaussian</b>: a tilted Gaussian on a flat background fitted to everything within 4.5 standard deviations
+(of the region of shape, wider along A3); the intensity is its volume. Strong reflections are fitted free, weak ones
+with the shape of the strong ones held.</li>
 </ul>
 <p>The 3 and the 4.5 are settings (Settings..., "shape: peak" and "shape: shell"). The errors: for a strong spot that sets
 its own region the error of shape is about 18 % too small, because the region follows the counting noise (forward model,
 200 draws); it is not corrected. The error of the 3D Gaussian is right.</p>
-<p>In the pictures: solid = the 3 standard deviations, dashed = the outside of the shell. The rocking curve shows, step
-by step, the sum over the pixels of that step inside the ellipsoid, the background there (dashed) and, for the 3D
-Gaussian, the fit (black).</p>
+<p>In the pictures: solid = the region (3 standard deviations, wider along A3), dashed = the outside of the shell. The
+rocking curve shows, step by step, the sum over the pixels of that step inside the ellipsoid, the background there
+(dashed) and, for the 3D Gaussian, the fit (black).</p>
 <h3>ZEBRA: integrated at the peak</h3>
 <p>Every method looks for the peak round its prediction (1.5 degrees in A3 and 15 pixels either way by default, Settings) and
 centres its region there: a UB that is a little off does not move the region off the spot. The table shows the shift (A3,
 row, column) and the flag <b>moved</b> when it is more than a width. With no peak above I/sigma 5 in the window
 (<b>peakNotFound</b>), or with two (<b>twoPeaks</b>, a splitting or a neighbour), the prediction is kept. On ZEBRA the
 vertical radius is 0.24 1/&Aring; by default: the spots are tall.</p>
-<p><b>noBackground</b> (any method): the window leaves no background inside the scan, so there is no intensity. Make
-the A3 half-width smaller, or use shape.</p>
+<p><b>noBackground</b> (any method): the window leaves no background inside the scan, so there is no intensity. profile
+and intArea keep their number when the fitted line has at least 3 steps beyond 2 fitted widths on each side of the peak;
+the rocking curve says which. Otherwise make the A3 half-width of the reflection smaller (<b>this reflection...</b>), or use shape.</p>
+<p><b>full box</b> (adaptive): no reflection is located in the files integrated together (no peak fitted with I/sigma
+above 10), so there is no width to set the windows by. Every reflection takes the full box of the radii, also where a
+reference gives a window; the report, the status line and the rocking curve say so and name the files.</p>
 """
 
     def showHelp(self):
@@ -4246,7 +5293,7 @@ the A3 half-width smaller, or use shape.</p>
         self.helpWindow.show()
         self.helpWindow.raise_()
 
-    def _drawRegion(self, axes, views):
+    def _drawRegion(self, axes, views, clickAxes=None):
         """The three pictures of `Integration.regionImages`: the data round
         the reflection with the region it was integrated over."""
         from matplotlib.colors import PowerNorm
@@ -4257,7 +5304,7 @@ the A3 half-width smaller, or use shape.</p>
         if not flatPanel.CYLINDER:      # (ZEBRA) Integration._flatGeometry
             names.update({'twoTheta': '|gamma| across the panel (deg)', 'height': 'height on the panel (mm)'})
         for ax, (name, across, along, title) in zip(axes, panels):
-            self._clickAxes[ax] = (across, along)
+            (self._clickAxes if clickAxes is None else clickAxes)[ax] = (across, along)
             image = np.asarray(views[name], dtype=float) * self.scale
             if name != 'detector':
                 image = image.T
@@ -4297,8 +5344,10 @@ the A3 half-width smaller, or use shape.</p>
             'profile': 'area of the Gaussian fitted on a line (the fit_area of pyzebra)',
             'intArea': 'points summed minus the line of that fit (the int_area of pyzebra)',
             'ellipsoid': 'sum inside an ellipsoid in Q minus a shell round it; shown: the box of the same radii',
-            'shape': 'sum inside the ellipsoid of the spot (3 widths) minus the mean of the shell to 4.5',
-            'gaussian': 'volume of a tilted 3D Gaussian on a flat background fitted out to 4.5 widths'}
+            'shape': 'sum inside the ellipsoid of the spot (3 widths; along A3 at least 4.5 and 2.5 steps) minus the mean '
+                     'of the shell to 4.5',
+            'gaussian': 'volume of a tilted 3D Gaussian on a flat background fitted out to 4.5 widths (of the region of '
+                        'shape)'}
 
     def _drawAnatomy(self, ax, result, fallback, colour, alone=True):
         """Draw how one result was arrived at, and return the lines that say
@@ -4341,8 +5390,21 @@ the A3 half-width smaller, or use shape.</p>
                 ax.axvline(middle + side * half, color=colour, ls=':', lw=0.7)
         ax.axvline(predicted, color=colour, ls='--', lw=0.6)
         says = ['%s: %s' % (method, self.WHAT.get(method, ''))] + self._searchWords(result)
+        sides = result.get('backgroundSteps')            # (ZEBRA) profile and intArea, the window wider than the scan
+        if result.get('backgroundFrom') == 'fit':
+            says.append('background: the line of the fit, on %d steps left and %d right beyond %g widths\n'
+                        '(the window is wider than the scan)' % (sides[0], sides[1], Integration.SIDE_WIDTHS))
         if result.get('noBackground'):
-            says.append('no background: the window is wider than the scan, so no intensity')
+            if sides is not None:
+                says.append('no background: the window is wider than the scan, and the fit has %d steps left and\n'
+                            '%d right beyond %g widths (%d needed on each side), so no intensity'
+                            % (sides[0], sides[1], Integration.SIDE_WIDTHS, Integration.SIDE_STEPS))
+            else:
+                says.append('no background: the window is wider than the scan, so no intensity')
+        if result.get('noneLocated'):                   # (ZEBRA) adaptive
+            says.append('full box: no reflection located in the files integrated together (no peak fitted with I/sigma\n'
+                        'above 10), so no width to set the window by%s'
+                        % ('; the window of the reference is not used' if result.get('referenceNotUsed') else ''))
         if method != 'ellipsoid' and result.get('background') is not None and np.isfinite(result['background']):
             origin = result.get('lineOrigin', predicted)
             line = (result['background'] + result.get('slope', 0.0) * (a3 - origin)) * pixels
@@ -4378,10 +5440,12 @@ the A3 half-width smaller, or use shape.</p>
         extra = Integration.flags(result) + (['narrowed'] if result.get('narrowed') else [])
         if extra:
             says.append('flags: ' + ', '.join(extra))
-        if method == 'profile' and result.get('badFit') and (result.get('chi2') or 0.0) > Integration.CHI2_LIMIT:
-            says.append('badFit: chi2 > %g, the peak is not a Gaussian (see the black curve\n'
-                        'against the points); its area leaves out the tails. intArea sums the points.'
-                        % Integration.CHI2_LIMIT)
+        if method == 'profile' and result.get('badFit') and result.get('pValue') is not None \
+                and result['pValue'] < Integration.BAD_FIT_P:
+            says.append('badFit: chi2 %.1f, p %.2g below %g: the counts reject a Gaussian (see the black curve\n'
+                        'against the points); its area leaves out the tails, and its error is that of the counts,\n'
+                        'not scaled up. intArea sums the points.'
+                        % (result['chi2'], result['pValue'], Integration.BAD_FIT_P))
         return '\n'.join(says)
 
     @staticmethod
@@ -4425,7 +5489,12 @@ the A3 half-width smaller, or use shape.</p>
         source = {'own': 'its own', 'neighbours': 'of the strong ones round it', 'radii': 'the ellipsoid of the radii (no strong one)'}
         widths = np.sqrt(np.diag(np.asarray(result['covariance'], dtype=float)))
         says.append('shape %s: widths %.3f deg, %.1f rows, %.1f columns' % (source.get(result.get('shapeFrom'), '?'), *widths))
-        says.append('A3 %.3f +- %.3f deg (3 widths); %d pixel-steps summed' % (curve['centre'], curve['half'], result.get('count', 0)))
+        if result.get('a3Widened'):     # (ZEBRA)
+            says.append('A3 %.3f +- %.3f deg (widened along A3 to at least %g steps and %g widths of the spot); %d pixel-steps '
+                        'summed' % (curve['centre'], curve['half'], Integration.SHAPE_A3_STEPS, Integration.SHAPE_A3_SIGMAS,
+                                    result.get('count', 0)))
+        else:
+            says.append('A3 %.3f +- %.3f deg (3 widths); %d pixel-steps summed' % (curve['centre'], curve['half'], result.get('count', 0)))
         if result.get('completeness'):
             says.append('divided by %.3f, the share of a Gaussian of this shape the sum holds' % result['completeness'])
         if result.get('chi2') is not None:
@@ -4454,7 +5523,9 @@ the A3 half-width smaller, or use shape.</p>
                 # with the whole list, as the table was made: the others are what a
                 # window is drawn in against, and where a held fit takes its width from
                 wanted = Integration._key(row['hkl'])
+                each = {}
                 for method in self.methods:
+                    each[method] = []
                     for result in Integration.integrate(ds, self.ub, getattr(self, 'hkls', [row['hkl']]),
                                                         method=method, shell=self.shell.value(),
                                                         centring=self.main.ubTab.centring.currentText(),
@@ -4462,6 +5533,7 @@ the A3 half-width smaller, or use shape.</p>
                         if Integration._key(result['hkl']) != wanted:
                             continue
                         value, sigma = result['intensity'] * self.scale, result['sigma'] * self.scale
+                        each[method].append(dict(result, intensity=value, sigma=sigma))
                         good = np.isfinite(sigma) and sigma > 0
                         lines.append('  %-10s  %-24s %10.5g  %9.2g  %8s   %s' % (
                             method, os.path.basename(str(result.get('file', '')))[:24], value, sigma,
@@ -4471,40 +5543,52 @@ the A3 half-width smaller, or use shape.</p>
             reportException(self, 'Comparing the methods')
             return
         self.report.setPlainText(self.report.toPlainText().split('\n\nevery method on (')[0] + '\n' + '\n'.join(lines))
+        # and in the tab 'compare methods', which is shown
+        chosen = self.method()
+        if each.get(chosen):
+            self._fillCompare(each, chosen)
+            self.reportTabs.setCurrentWidget(self.comparePage)
 
-    def setA3Width(self):
-        """The A3 half-width of the selected reflection, set by hand."""
+    def openByHand(self):
+        """The pop-up of the selected reflection: the button "this reflection..." and a right-click on a row."""
         row = self._selected()
-        if row is None:
-            errorBox(self, APP_NAME, 'Select a reflection in the table first.')
+        if row is None or not self.results or self.main.ds is None:
+            errorBox(self, APP_NAME, 'Integrate, and select a reflection in the table, first.')
             return
-        self.a3Widths[Integration._key(row['hkl'])] = float(self.a3Half.value())
-        self.integrate()
+        if self.byHandDialog is not None:
+            self.byHandDialog.close()
+        try:
+            self.byHandDialog = ByHandDialog(self, row)
+        except Exception:
+            reportException(self, 'Setting a reflection by hand')
+            return
+        self.byHandDialog.show()
+        self.byHandDialog.raise_()
 
-    def clearA3Widths(self):
-        if self.a3Widths or self.centres:
-            self.a3Widths, self.centres = {}, {}
+    def _rightClick(self, place):
+        index = self.table.rowAt(place.y())
+        if index >= 0:
+            self.table.selectRow(index)
+            self.openByHand()
+
+    def clearByHand(self):
+        if self.byHand:
+            self.byHand = {}
             if self.results:
                 self.integrate()
 
-    def _centreClick(self, event):
-        """While the button is pressed, a click puts the centre of the selected reflection there."""
-        names, row = getattr(self, '_clickAxes', {}).get(event.inaxes), self._selected()
-        if not self.centreButton.isChecked() or names is None or event.xdata is None or row is None \
-                or self.canvas.toolbar.mode:
-            return
-        key = Integration._key(row['hkl'])
-        centre = list(self.centres.get(key, (None, None, None)))
-        side = -1.0 if 'twoTheta' in names and row['behind'][0]['region']['centre'][1] < 0 else 1.0
-        for name, value in zip(names, (event.xdata, event.ydata)):
-            if name is not None:
-                centre[('a3', 'twoTheta', 'height').index(name)] = float(value) * {'a3': 1.0, 'twoTheta': side, 'height': 1e-3}[name]
-        self.centres[key] = tuple(centre)
-        self.integrate()
+    def _selectKey(self, key):
         match = [i for i in range(self.table.rowCount())
                  if Integration._key(self.rows[self.table.item(i, 0).data(QtCore.Qt.UserRole)]['hkl']) == key]
         if match:
             self.table.selectRow(match[0])
+
+    def _byHandText(self):
+        """What is set by hand, for the report: the reflections and what is set for each."""
+        if not self.byHand:
+            return ''
+        return '   (%s)' % '; '.join('(%s) %s' % (' '.join('%g' % v for v in key), ', '.join(sorted(entry)))
+                                     for key, entry in sorted(self.byHand.items()))
 
     def _plotSeries(self, row):
         """Left: the rocking curves of the selected reflection in every file,
@@ -4579,19 +5663,32 @@ the A3 half-width smaller, or use shape.</p>
         if path:
             self.exportTo(path)
 
+    def _provenance(self, **settings):
+        """What the results were made from, as JSON for the header of an export: the files, wavelength, cell, UB,
+        height and zero, and on ZEBRA the panel calibration (MainWindow.provenance), the counts per monitor N the values
+        were multiplied by when they were integrated, the method and the region."""
+        # the hkl keys of what was set by hand as text: JSON keys are strings
+        info = dict(self.region, **dict((name, dict(('%g %g %g' % k, v) for k, v in self.region[name].items()))
+                                        for name in ('a3Widths', 'centres', 'byHand') if self.region.get(name)))
+        info.update(method=self.results[0]['method'], intensityPerMonitor=self.scale)
+        info.update(settings)
+        return json.dumps(self.main.provenance(**info), indent=1)
+
     def exportTo(self, path):
         """A FullProf .int if the name ends so, the text table otherwise."""
         skip = self.skipBox.isChecked()
         name = os.path.basename(path)
+        if self.isSeries and path.lower().endswith('.int'):
+            errorBox(self, APP_NAME, 'A series cannot go into a FullProf .int file: such a file holds one set of '
+                     'intensities, and a series has one for every value.\n\nExport the series as a text table '
+                     '(.txt), or export one value at a time: load the files of that value only, integrate them, '
+                     'and export to .int.')
+            return
         try:
             if self.isSeries and not path.lower().endswith('.int'):
                 # two shapes: a line per reflection and file, and a line per
                 # file with a pair of columns per reflection, for plotting
-                # the hkl keys of what was set by hand as text: JSON keys are strings
-                region = dict(self.region, **dict((name, dict(('%g %g %g' % k, v) for k, v in self.region[name].items()))
-                                                  for name in ('a3Widths', 'centres') if self.region.get(name)))
-                header = json.dumps(self.main.provenance(series=self.along,
-                                                         method=self.results[0]['method'], **region), indent=1)
+                header = self._provenance(series=self.along)
                 written = Integration.writeSeries(path, self.results, header=header)
                 wide = os.path.splitext(path)[0] + '_wide' + (os.path.splitext(path)[1] or '.txt')
                 files = Integration.writeSeries(wide, self.results, wide=True, header=header)
@@ -4606,13 +5703,20 @@ the A3 half-width smaller, or use shape.</p>
                         lines.append('exported %s: the same with the method %s' % (os.path.basename(other), method))
             elif not path.lower().endswith('.int'):
                 written = Integration.writeTable(path, self.rows, skipFlagged=skip,      # (ZEBRA) the status first
-                                                 header='' if flatPanel.CYLINDER else flatPanel.integrationStatus(flatPanel.NOTE))
+                                                 header=self._provenance() if flatPanel.CYLINDER else
+                                                 flatPanel.integrationStatus(flatPanel.NOTE) + '\n' + self._provenance())
                 lines = ['exported %s: %d of %d rows' % (name, written, len(self.rows))]
             else:
                 ds = self.main.ds
                 wavelength = float(ds[0].wavelength)
-                title = 'DMCpy %s integration of %s' % (self.results[0]['method'],
-                                                        ', '.join(df.fileName for df in ds))
+                sample = self.main.sampleTab
+                # (ZEBRA) no height and no 2theta zero: the panel calibration is in the status that comes first
+                title = ('DMCpy %s integration, counts per monitor of %g, %sUB %s; files %s' % (
+                    self.results[0]['method'], self.scale,
+                    'height %+.2f mm, 2theta zero %+.3f deg, ' % (1e3 * float(ds[0].sampleOffsetZ), float(ds[0].twoThetaOffset))
+                    if flatPanel.CYLINDER else '',
+                    sample.ubSource or ('applied' if sample.ubApplied else 'none applied'),
+                    ', '.join(os.path.basename(df.fileName) for df in ds)))
                 if not flatPanel.CYLINDER:
                     title = '%s; %s' % (flatPanel.integrationStatus(flatPanel.NOTE), title)     # (ZEBRA)
                 done = Integration.writeFullProf(path, self.rows, wavelength, title=title, skipFlagged=skip)
@@ -4640,6 +5744,9 @@ the A3 half-width smaller, or use shape.</p>
         except Exception:
             reportException(self, 'Export')
             return
+        if self.region.get('byHand'):
+            lines.append('set by hand: %s' % ', '.join('(%s)' % ' '.join('%g' % v for v in key)
+                                                       for key in sorted(self.region['byHand'])))
         self.report.setPlainText('\n'.join(self.summary + [''] + lines))
         self.statusMessage.emit('exported %s' % name)
 
@@ -4755,7 +5862,9 @@ class PlannerTab(QtWidgets.QWidget):
                     'and the list below call "measured" is what this range\n'
                     'brings into reflection.\n\n'
                     'A3 is periodic, so a range that runs backwards is read as\n'
-                    'wrapping through 360 -- 300 to 60 means 300..420.')
+                    'wrapping through 360 -- 300 to 60 means 300..420.\n\n'
+                    'On the plot, drag an end of the range to move it, or drag\n'
+                    'inside the range to move the whole of it.')
         self.a3Start = spin(0.0, -720.0, 720.0, 1.0, 1, 90)
         self.a3Stop = spin(180.0, -720.0, 720.0, 1.0, 1, 90)
         grid.addWidget(pair('A3 from', self.a3Start, rangeTip), 0, 0)
@@ -4865,21 +5974,26 @@ class PlannerTab(QtWidgets.QWidget):
 
         # controls above, report below, with a handle between them so the
         # list of what is measured can be given as much room as it needs
+        # wider, and the report lower, by default
         scroll = QtWidgets.QSplitter(QtCore.Qt.Vertical)
         scroll.addWidget(controls)
         scroll.addWidget(self.report)
-        scroll.setSizes([525, 275])
-        scroll.setMinimumWidth(300)
+        scroll.setSizes([660, 180])
+        scroll.setMinimumWidth(340)
+        self.sideSplit = scroll
 
         split = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
         split.addWidget(scroll)
         self.canvas = Canvas(self, 8.0, 5.0)
         split.addWidget(self.canvas)
         split.setStretchFactor(1, 1)
-        split.setSizes([630, 1000])
+        split.setSizes([760, 900])
+        self.planSplit = split
         outer.addWidget(split)
         self._dragFrom = None
+        self._grab = None
         self.canvas.canvas.mpl_connect('button_press_event', self._pressed)
+        self.canvas.canvas.mpl_connect('motion_notify_event', self._moved)
         self.canvas.canvas.mpl_connect('button_release_event', self._released)
 
     def measuredSegments(self):
@@ -4998,8 +6112,8 @@ class PlannerTab(QtWidgets.QWidget):
         if self.usableFile() is not None:
             self.wavelengthEdit.clear()
 
-    def _search(self, sample, twoTheta, Ki, radius, branch, limit=False):
-        """(qMin, qMax, hklMax, reflections), or None after saying why not. Sets nothing."""
+    def _search(self, sample, twoTheta, Ki, radius, branch, limit=False, height=0.0):
+        """(qMin, qMax, hklMax, reflections), or None after saying why not. Sets nothing. `height`: of the sample (m)."""
         try:
             with Busy(self.main, 'computing reachable reflections'):
                 qMin, qMax = dmccore.qRange(twoTheta, Ki)
@@ -5015,7 +6129,11 @@ class PlannerTab(QtWidgets.QWidget):
                     return None
                 reflections = dmccore.reachableReflections(
                     sample, Ki, qMin, qMax, radius=radius,
-                    hklMax=hklMax, a3Branch=branch)
+                    hklMax=hklMax, a3Branch=branch, height=height)
+                # what the lattice forbids is left out, by the centring of the UB tab
+                allowed = UB.CENTRING[self.main.ubTab.centring.currentText()]
+                reflections = [r for r in reflections
+                               if allowed(int(round(r['H'])), int(round(r['K'])), int(round(r['L'])))]
         except Exception:
             reportException(self, 'Planning')
             return None
@@ -5084,7 +6202,8 @@ class PlannerTab(QtWidgets.QWidget):
             self.reset()
             return
         branch = self.a3Start.value()
-        found = self._search(sample, twoTheta, Ki, radius, branch, limit=True)
+        height = float(df.sampleOffsetZ) if usable else 1e-3 * self.main.sampleTab.height.value()
+        found = self._search(sample, twoTheta, Ki, radius, branch, limit=True, height=height)
         if found is None:
             self.reset()
             return
@@ -5161,7 +6280,10 @@ class PlannerTab(QtWidgets.QWidget):
             plane = (shortest(p1), shortest(p2))
         segments = [] if nominal or source == 'typed' else self.measuredSegments()
         branch = min(s[0] for s in segments) if segments else self.a3Start.value()
-        found = self._search(sample, df.twoTheta, Ki, df.radius, branch)
+        # limited in every mode, the file's wavelength too: a wrong cell or UB
+        # can ask for millions of indices as a mistyped wavelength can
+        found = self._search(sample, df.twoTheta, Ki, df.radius, branch, limit=True,
+                             height=float(df.sampleOffsetZ))
         if found is None:
             self.reset()
             return
@@ -5400,14 +6522,70 @@ class PlannerTab(QtWidgets.QWidget):
                 'drag across the map: press and release mark the ends of the '
                 'A3 range')
 
+    #: how near an end of the A3 range (degrees of A3) a press takes that end rather than the whole range
+    GRAB_END = 4.0
+
+    def _a3At(self, event):
+        """The A3 of the place under the mouse: the x of the A3 view, or the A3 that reaches the point of the map."""
+        if event.inaxes is None or event.xdata is None or self.Ki is None:
+            return None
+        if not self.viewCombo.currentText().startswith('reciprocal'):
+            return float(event.xdata)
+        a3 = dmccore.a3OfPoint(event.xdata, event.ydata, self.Ki)[0]
+        return float(a3) if np.isfinite(a3) else None
+
     def _pressed(self, event):
-        if not self.dragButton.isChecked() or self.Ki is None:
+        if not self.dragButton.isChecked():
+            # the A3 range is dragged on the plot: an end, or inside it the whole range
+            if self.reflections and event.button == 1 and not self.canvas.toolbar.mode:
+                a3 = self._a3At(event)
+                if a3 is not None:
+                    self._grab = self._grabOf(a3)
+            return
+        if self.Ki is None:
             return
         if event.inaxes is None or event.xdata is None:
             return
         self._dragFrom = (event.xdata, event.ydata)
 
+    def _grabOf(self, a3):
+        """What a press at this A3 takes: (part, A3 from, A3 to, A3 pressed, moved) or None outside the range."""
+        start, stop = self.a3Start.value(), self.a3Stop.value()
+        width = stop - start + (360.0 if stop < start else 0.0)
+
+        def apart(a, b):
+            return (a - b + 180.0) % 360.0 - 180.0
+        ends = [(abs(apart(a3, start)), 'start'), (abs(apart(a3, start + width)), 'stop')]
+        near, part = min(ends)
+        if near > self.GRAB_END:
+            part = 'whole' if (a3 - start) % 360.0 <= width else None
+        return None if part is None else [part, start, stop, a3, 0.0]
+
+    def _moved(self, event):
+        if self._grab is None:
+            return
+        a3 = self._a3At(event)
+        if a3 is None:
+            return
+        self._grab[4] += (a3 - self._grab[3] + 180.0) % 360.0 - 180.0      # A3 is periodic: summed step by step
+        self._grab[3] = a3
+        part, start, stop, _a, moved = self._grab
+        for box, value, moves in ((self.a3Start, start, part in ('start', 'whole')),
+                                  (self.a3Stop, stop, part in ('stop', 'whole'))):
+            box.blockSignals(True)
+            box.setValue(value + moved if moves else value)
+            box.blockSignals(False)
+        now = datetime.datetime.now()
+        if (now - getattr(self, '_drawn', datetime.datetime.min)).total_seconds() > 0.08:
+            self._drawn = now
+            self._plot([] if self.nominal or self.wavelengthSource == 'typed' else self.measuredSegments())
+
     def _released(self, event):
+        if self._grab is not None:
+            self._moved(event)
+            self._grab = None
+            self._replot()
+            return
         if not self.dragButton.isChecked() or self.Ki is None:
             return
         start = getattr(self, '_dragFrom', None)
@@ -5680,8 +6858,8 @@ class DetectorTab(QtWidgets.QWidget):
             w.valueChanged.connect(self._replot)
         row = QtWidgets.QHBoxLayout()
         for text, factor, tip in (
-                ('darker', 0.7, 'Pull the top of the scale down, bringing weak features up.'),
-                ('brighter', 1.4, 'Push the top of the scale up.')):
+                ('darker', 1.4, 'Push the top of the scale up: less of the picture is bright.'),
+                ('brighter', 0.7, 'Pull the top of the scale down, bringing weak features up.')):
             b = QtWidgets.QPushButton(text)
             b.setToolTip(tip)
             b.clicked.connect(lambda _checked=False, f=factor: self._nudge(f))
@@ -5762,12 +6940,16 @@ class DetectorTab(QtWidgets.QWidget):
         if df is None:
             return
         a3 = np.atleast_1d(np.asarray(df.A3, dtype=float))
+        if flatPanel.CYLINDER:
+            angles = ['twoTheta   : %.1f .. %.1f deg' % (np.min(df.twoTheta), np.max(df.twoTheta)),
+                      'height     : %.3f .. %.3f m' % (np.min(df.pixelPosition[2]),
+                                                       np.max(df.pixelPosition[2]))]
+        else:       # (ZEBRA) twoTheta is minus gamma
+            angles = ['gamma      : %.1f .. %.1f deg' % (-np.max(df.twoTheta), -np.min(df.twoTheta)),
+                      'nu         : %.1f .. %.1f deg' % (np.min(df.nuPixel), np.max(df.nuPixel))]
         self.info.setPlainText('\n'.join([
             'shape      : %s' % (tuple(df.countShape),),
-            'A3         : %.2f .. %.2f deg, %d steps' % (a3.min(), a3.max(), a3.size),
-            'twoTheta   : %.1f .. %.1f deg' % (np.min(df.twoTheta), np.max(df.twoTheta)),
-            'vertical   : %.3f .. %.3f m' % (np.min(df.verticalPosition),
-                                             np.max(df.verticalPosition)),
+            'A3         : %.2f .. %.2f deg, %d steps' % (a3.min(), a3.max(), a3.size)] + angles + [
             'wavelength : %.4f AA' % df.wavelength]))
 
     def _nudge(self, factor):
@@ -5818,10 +7000,19 @@ class DetectorTab(QtWidgets.QWidget):
         # As a positive angle, as the interactive viewer shows it: the detector
         # of DMC is on the side of negative 2theta, and the sign says nothing here.
         twoTheta = np.abs(np.asarray(df.twoTheta, dtype=float))
-        vertical = np.asarray(df.verticalPosition, dtype=float)
-        # twoTheta is (nZ, nTwoTheta) and varies a little down the detector, so
-        # the mesh is built from it rather than from an extent.
-        Y = np.repeat(vertical.reshape(-1, 1), twoTheta.shape[1], axis=1)
+        if flatPanel.CYLINDER:
+            # twoTheta is (nZ, nTwoTheta) and varies a little down the detector, so
+            # the mesh is built from it rather than from an extent. Upward is the
+            # height of the pixel, pixelPosition[2] = -verticalPosition, as the
+            # Interactive tab draws it.
+            Y = np.asarray(df.pixelPosition, dtype=float)[2].reshape(twoTheta.shape)
+            xlabel, ylabel = r'$2\theta$ (deg)', 'height (m)'
+        else:
+            # (ZEBRA) the flat panel as the Interactive tab has it, nu upward; what
+            # runs along is gamma (twoTheta is minus gamma), not 2theta once the arm
+            # is lifted: cos 2theta = cos gamma cos nu
+            Y = np.asarray(df.nuPixel, dtype=float)
+            xlabel, ylabel = 'gamma (deg)', 'nu (deg)'
         norm = None
         kwargs = {}
         if self.logBox.isChecked():
@@ -5839,8 +7030,8 @@ class DetectorTab(QtWidgets.QWidget):
         mesh = ax.pcolormesh(twoTheta, Y, image, shading='nearest',
                              norm=norm, **kwargs)
         self._mesh = mesh
-        ax.set_xlabel(r'$2\theta$ (deg)')
-        ax.set_ylabel('vertical position (m)')
+        ax.set_xlabel(xlabel)
+        ax.set_ylabel(ylabel)
         bar = fig.colorbar(mesh, ax=ax, fraction=0.046, pad=0.03)
         bar.set_label('intensity', fontsize=9)
         bar.ax.tick_params(labelsize=8, direction='in')
@@ -5932,10 +7123,10 @@ class InteractiveTab(QtWidgets.QWidget):
 
         row = QtWidgets.QHBoxLayout()
         for text, slot, tip in (
-                ('darker', lambda: self._nudge(0.7),
+                ('darker', lambda: self._nudge(1.4),
+                 'Push the top of the scale up: less of the picture is bright.'),
+                ('brighter', lambda: self._nudge(0.7),
                  'Pull the top of the scale down, bringing weak features up.'),
-                ('brighter', lambda: self._nudge(1.4),
-                 'Push the top of the scale up.'),
                 ('reset', self._scaleChanged,
                  'Recompute the limits from the current rule.')):
             b = QtWidgets.QPushButton(text)
@@ -7232,6 +8423,13 @@ class ViewerTab(QtWidgets.QWidget):
         except ValueError as exc:
             errorBox(self, APP_NAME, str(exc))
             return
+        if hkl is not None and any(abs(v - round(v)) > 1e-6 for v in hkl):
+            # rounded, 1/3 1/3 0 would go into Refine UB as the lattice reflection 0 0 0
+            errorBox(self, APP_NAME, '"Add to UB peaks" takes the indices of a lattice reflection: three whole '
+                     'numbers, and "%s" is not.\n\nA satellite is indexed from the propagation vector on the Sample '
+                     'tab: add the peak with H K L empty, and index the table on the UB tab.'
+                     % self.alignHKLEdit.text().strip())
+            return
         self.main.ubTab.addPeak(q, hkl)
         self._clearMarker()
         self.statusMessage.emit('added to the UB peak table: %.4f %.4f %.4f' % tuple(q))
@@ -7257,6 +8455,45 @@ class ViewerTab(QtWidgets.QWidget):
 # --------------------------------------------------------------------------- #
 #  2D cut
 # --------------------------------------------------------------------------- #
+
+GRID_MIN_PIXELS = 8.0
+
+
+def wholeStep(ax, which, minimum=GRID_MIN_PIXELS):
+    """The step of the grid lines of h (which 0) or of k (which 1) on lattice axes: 1, or 2 where the lines of step 1 would
+    be closer than `minimum` pixels on the screen; never a fraction. The lines of one h are parallel in the plane, and their
+    distance apart is measured across them, so it holds also for a lattice that is not orthogonal."""
+    origin, one, other = ax.transData.transform(np.array([np.ravel(ax.sample.tr(x, y)) for x, y in ((0.0, 0.0), (1.0, 0.0), (0.0, 1.0))],
+                                                         dtype=float))
+    along, across = (other - origin, one - origin) if which == 0 else (one - origin, other - origin)
+    length = np.hypot(*along)
+    gap = abs(along[0] * across[1] - along[1] * across[0]) / length if length > 0 else 0.0
+    return 1.0 if gap >= minimum else 2.0
+
+
+def wholeLatticeGrid(ax):
+    """The grid lines and ticks of the lattice axes `ax` (createRLUAxes) at whole h and k, the step from wholeStep, found
+    again at every draw so that a zoom or a resize keeps them whole. The step createRLUAxes picks from the span (0.2, 0.25,
+    2, 5 ...) is set aside."""
+    import matplotlib.ticker as mticker
+    from DMCpyZEBRA import RLUAxes
+
+    class WholeStep(RLUAxes.MultipleLocator):
+        def __init__(self, which):
+            super(WholeStep, self).__init__(base=1.0)
+            self.which = which
+
+        def set_params(self, *args, **kwargs):      # createRLUAxes sets its own step after every change of the limits
+            pass
+
+        def __call__(self, v1, v2):
+            mticker.MultipleLocator.set_params(self, base=wholeStep(ax, self.which))
+            return super(WholeStep, self).__call__(v1, v2)
+
+    ax._grid_helper.update_grid_finder(grid_locator1=WholeStep(0), grid_locator2=WholeStep(1))
+    ax.xbase = ax.ybase = 1.0
+    return ax
+
 
 class Cut2DTab(QtWidgets.QWidget):
 
@@ -7409,12 +8646,20 @@ class Cut2DTab(QtWidgets.QWidget):
         except ValueError as exc:
             errorBox(self, APP_NAME, str(exc))
             return
+        d1, d2 = points[1] - points[0], points[2] - points[0]
+        if not np.linalg.norm(np.cross(d1, d2)) > 1e-9 * np.linalg.norm(d1) * np.linalg.norm(d2):
+            errorBox(self, APP_NAME, 'P1, P2 and P3 lie on one line (or two of them are the same point), so they do not '
+                     'give a plane: P2 - P1 and P3 - P1 must point in different directions.')
+            return
         if self.rluBox.isChecked() and missingUB(self, 'A cut'):
             return
-        self.resultRlu = self.rluBox.isChecked()
-        self.settings = self.main.provenance(
+        # the settings go with the map: set together with it once the cut is made, so that a cut that fails or is
+        # not made leaves the map shown with the settings it was made with (else Export wrote the old map with the
+        # settings of the failed cut)
+        rlu = self.rluBox.isChecked()
+        settings = self.main.provenance(
             made='DataSet.cutQPlane', points=points.tolist(), width=self.width.value(),
-            dQx=self.dQx.value(), dQy=self.dQy.value(), rlu=self.resultRlu, steps=int(self.steps.value()))
+            dQx=self.dQx.value(), dQy=self.dQy.value(), rlu=rlu, steps=int(self.steps.value()))
         sets = seriesSets(self, self.main) if self.seriesBox.isChecked() else None
         if self.seriesBox.isChecked() and sets is None:
             return
@@ -7422,20 +8667,21 @@ class Cut2DTab(QtWidgets.QWidget):
         if common is None:
             return
         sets, window = common
-        self.settings['commonA3'] = None if window is None else [float(v) for v in window]
+        settings['commonA3'] = None if window is None else [float(v) for v in window]
         cutArgs = dict(points=points, width=self.width.value(), dQx=self.dQx.value(), dQy=self.dQy.value(),
-                       rlu=self.rluBox.isChecked(), steps=self.steps.value())
+                       rlu=rlu, steps=self.steps.value())
         try:
             with Busy(self.main, 'cutting the plane'):
                 if sets is None:
-                    out, self.seriesResult = ds.cutQPlane(**cutArgs), None
+                    out, seriesResult = ds.cutQPlane(**cutArgs), None
                 else:   # the same cut of the files of every value
-                    out, self.seriesResult = None, [(name, value, sub.cutQPlane(**cutArgs)) for name, value, sub in sets]
-                    self.seriesFiles = [[os.path.basename(df.fileName) for df in sub] for _name, _value, sub in sets]
+                    out, seriesResult = None, [(name, value, sub.cutQPlane(**cutArgs)) for name, value, sub in sets]
         except Exception:
             reportException(self, '2D cut')
             return
-        self.result = out
+        if sets is not None:
+            self.seriesFiles = [[os.path.basename(df.fileName) for df in sub] for _name, _value, sub in sets]
+        self.result, self.seriesResult, self.resultRlu, self.settings = out, seriesResult, rlu, settings
         self._plot()
         self.statusMessage.emit(('2D cut done' if sets is None else '2D cut of %d values done' % len(sets)) +
                                 ('; A3 %.2f..%.2f for all values (common range)' % window if window else ''))
@@ -7565,7 +8811,7 @@ class Cut2DTab(QtWidgets.QWidget):
         stay in 1/AA, so angles are true, and the ticks and the grid are those
         of the lattice, also when it is not orthogonal. Built as
         DataSet.plotQPlane builds them. None if that fails; the cut is then
-        drawn on plain Q axes. `result` is the cut (default the single one) and
+        drawn on plain Q axes. The grid is at whole h, k, l (wholeLatticeGrid). `result` is the cut (default the single one) and
         `ids` the place of the axes, (rows, columns, number), for a series."""
         result = self.result if result is None else result
         import copy
@@ -7580,7 +8826,7 @@ class Cut2DTab(QtWidgets.QWidget):
                                                   np.cross(np.dot(sample.B, p1), np.dot(sample.B, p2))))
             sample.projectionVectors = np.array([sample.P1, sample.P2, sample.P3]).T
             sample.ROT = result[2]
-            ax = ds.createRLUAxes(sample=sample, figure=fig, ids=list(ids))
+            ax = wholeLatticeGrid(ds.createRLUAxes(sample=sample, figure=fig, ids=list(ids)))
             ax._step = result[3]
             return ax
         except Exception:
@@ -7834,8 +9080,8 @@ class Cut1DTab(QtWidgets.QWidget):
         if byCentre:    # the bin size in 1/AA, unrounded; the box shows it
             stepSize = float(np.linalg.norm(ds[0].sample.calculateHKLToQxQyQz(*step) if rlu else step))
             self.stepSize.setValue(stepSize)
-        self.resultRlu = rlu
-        self.settings = self.main.provenance(
+        # the settings go with the curve: set once the cut is made, as for the 2D cut
+        settings = self.main.provenance(
             made='DataSet.cut1D', P1=P1.tolist(), P2=P2.tolist(), rlu=rlu, stepSize=stepSize,
             width=self.width.value(), widthZ=self.widthZ.value(),
             **(dict(centre=centre.tolist(), step=step.tolist(), points=int(self.points.value())) if byCentre else {}))
@@ -7846,7 +9092,7 @@ class Cut1DTab(QtWidgets.QWidget):
         if common is None:
             return
         sets, window = common
-        self.settings['commonA3'] = None if window is None else [float(v) for v in window]
+        settings['commonA3'] = None if window is None else [float(v) for v in window]
         cutArgs = dict(rlu=rlu, stepSize=stepSize, width=self.width.value(), widthZ=self.widthZ.value(),
                        optimize=self.optimizeBox.isChecked())
         try:
@@ -7855,10 +9101,12 @@ class Cut1DTab(QtWidgets.QWidget):
                     results = [(None, None, ds.cut1D(P1, P2, **cutArgs))]
                 else:   # the same cut of the files of every value
                     results = [(name, value, sub.cut1D(P1, P2, **cutArgs)) for name, value, sub in sets]
-                    self.seriesFiles = [[os.path.basename(df.fileName) for df in sub] for _name, _value, sub in sets]
         except Exception:
             reportException(self, '1D cut')
             return
+        if sets is not None:
+            self.seriesFiles = [[os.path.basename(df.fileName) for df in sub] for _name, _value, sub in sets]
+        self.resultRlu, self.settings = rlu, settings
         scale = float(self.settings.get('intensityPerMonitor', 1.0))
         results = [(name, value, (np.asarray(pos), np.asarray(I, dtype=float) * scale, np.asarray(err, dtype=float) * scale))
                    for name, value, (pos, I, err) in results]
@@ -7885,7 +9133,8 @@ class Cut1DTab(QtWidgets.QWidget):
         index = self.xAxis.currentIndex()
         if index >= 3:
             d = pos - pos[:, :1]
-            return np.sqrt((d ** 2).sum(axis=0)), 'distance along cut'
+            return np.sqrt((d ** 2).sum(axis=0)), 'distance along cut %s' % (
+                '(rlu, length in H K L)' if self.resultNames is self.AXES_HKL else '(1/AA)')
         name = self.resultNames[index]
         return pos[index], name if self.resultNames is self.AXES_HKL else name + ' (1/AA)'
 
@@ -7896,7 +9145,7 @@ class Cut1DTab(QtWidgets.QWidget):
         fig = self.canvas.figure
         values = [value for _name, value, _result in self.seriesResult]
         norm = colors.Normalize(min(values), max(values) if max(values) > min(values) else min(values) + 1.0)
-        if min(values) > 0 and max(values) > 10 * min(values):   # 64 mK to 7.6 K: colour along log T, or all but one look alike
+        if min(values) > 0 and max(values) > 10 * min(values):   # e.g. 50 mK to 5 K: colour along log T, or all but one look alike
             norm = colors.LogNorm(min(values), max(values))
         n = len(values)
         if self.onePanel.isChecked():
@@ -8549,6 +9798,62 @@ class MeasurementTab(QtWidgets.QWidget):
 #  Main window
 # --------------------------------------------------------------------------- #
 
+#: sections of the settings that check themselves (the tab takes a default for anything of the wrong kind)
+SELF_CHECKED = ('point',)
+_LEFT_OUT = object()
+
+
+def checkedSettings(blob, example):
+    """The settings `blob` without the entries that are not of the kind the window writes (`example`, what configDict()
+    gives): a dict where a dict belongs, a number where a number belongs, and so on, inside dicts too. What is left out
+    takes its default. Returns the settings and the names of what was left out. Entries the window does not write (other
+    versions) are kept, and the sections in SELF_CHECKED are left to their tabs."""
+    bad = []
+
+    def number(v):
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and np.isfinite(v)
+
+    def numbers(v, count=None):
+        return isinstance(v, list) and all(number(x) for x in v) and (count is None or len(v) == count)
+
+    def same(value, kind, name):
+        if name == 'regions':
+            ok = isinstance(value, list) and all(isinstance(r, dict) for r in value)
+        elif name == 'panelCalibration':
+            ok = isinstance(value, dict) and all(numbers(v, 2) if k == 'centre' else number(v) for k, v in value.items())
+        elif isinstance(kind, bool):
+            ok = isinstance(value, bool)
+        elif isinstance(kind, (int, float)):
+            ok = number(value)
+        elif isinstance(kind, str):
+            ok = isinstance(value, str)
+        elif isinstance(kind, dict):
+            if not isinstance(value, dict):
+                ok = False
+            else:
+                out = {}
+                for key, entry in value.items():
+                    entry = same(entry, kind[key], name + '.' + key) if key in kind else entry
+                    if entry is not _LEFT_OUT:
+                        out[key] = entry
+                return out
+        elif isinstance(kind, list):
+            ok = isinstance(value, list) and (not kind or not numbers(kind) or numbers(value, len(kind)))
+        else:
+            ok = True
+        if not ok:
+            bad.append(name)
+            return _LEFT_OUT
+        return value
+
+    out = {}
+    for key, value in blob.items():
+        value = value if key in SELF_CHECKED or key not in example else same(value, example[key], key)
+        if value is not _LEFT_OUT:
+            out[key] = value
+    return out, bad
+
+
 class MainWindow(QtWidgets.QMainWindow):
 
     def __init__(self, folder=''):
@@ -8593,8 +9898,9 @@ class MainWindow(QtWidgets.QMainWindow):
             button.setVisible(SHOW_MEASUREMENT)
         self.setCentralWidget(self.tabs)
 
-        self.status = self.statusBar()
-        self.statusLabel = QtWidgets.QLabel(flatPanel.STATUS)
+        self.status = StatusBar(self)       # the long messages and the fixed line never share space
+        self.setStatusBar(self.status)
+        self.statusLabel = ElidedLabel(flatPanel.STATUS)
         self.status.addPermanentWidget(self.statusLabel)
         for w in self.allTabs:
             w.statusMessage.connect(self._status)
@@ -8811,7 +10117,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 'propagationBothSigns': s.splitBox.isChecked(),
                 'refs': {'q1': s.q1Edit.text(), 'q2': s.q2Edit.text(),
                          'hkl1': s.hkl1Edit.text(), 'hkl2': s.hkl2Edit.text(),
-                         'p1': s.p1Edit.text(), 'p2': s.p2Edit.text()},
+                         'p1': s.p1Edit.text(), 'p2': s.p2Edit.text(), 'filled': s.filledSettings()},
                 'planner': {'mode': self.plannerTab.orientCombo.currentIndex(),
                             'cell': [w.value() for w in self.plannerTab.cellEdits],
                             'p1': self.plannerTab.p1Edit.text(), 'p2': self.plannerTab.p2Edit.text(),
@@ -8820,9 +10126,12 @@ class MainWindow(QtWidgets.QMainWindow):
                             'follow': self.plannerTab.follow,
                             'alRings': self.plannerTab.alRings.isChecked(),
                             'cuRings': self.plannerTab.cuRings.isChecked()},
+                'ubSearch': self.ubTab.searchSettings(),
+                'integrate': self.integrateTab.settings(),
                 'regions': [dict(r) for r in self.regions],
                 'panelCalibration': dict(flatPanel.CALIBRATION),
                 'ubPredict': self.ubTab.predictSettings(),
+                'ubRefine': self.ubTab.refineChoices(),
                 'fonts': dict(FONTS),
                 'measurement': {
                     'temperatures': self.measurementTab.tempEdit.text(),
@@ -8836,7 +10145,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     'templates': self.measurementTab.templates(),
                     'log': self.measurementTab.log.toPlainText()}}
 
-    def applyConfig(self, blob):
+    def applyConfig(self, blob, method=False):
         if blob.get('version') != CONFIG_VERSION:
             return
         f, s = self.filesTab, self.sampleTab
@@ -8872,6 +10181,7 @@ class MainWindow(QtWidgets.QMainWindow):
         s.hkl2Edit.setText(d.get('hkl2', '0 0 1'))
         s.p1Edit.setText(d.get('p1', ''))
         s.p2Edit.setText(d.get('p2', ''))
+        s.setFilledSettings(d.get('filled'))
         s.updateProjectionLabel()
         p, d = self.plannerTab, blob.get('planner', {})
         cell = d.get('cell')
@@ -8894,8 +10204,11 @@ class MainWindow(QtWidgets.QMainWindow):
         p.orientCombo.setCurrentIndex(min(max(int(d.get('mode', 0)), 0), p.orientCombo.count() - 1))
         self.regions[:] = [dict(r) for r in blob.get('regions', [])]
         self.ubTab.setPredictSettings(blob.get('ubPredict', {}))
+        self.ubTab.setRefineChoices(blob.get('ubRefine', {}))
         self.windowFont.setValue(int(blob.get('fonts', {}).get('window', 0)))
         self.figureFont.setValue(int(blob.get('fonts', {}).get('figure', 0)))
+        self.ubTab.setSearchSettings(blob.get('ubSearch', {}))
+        self.integrateTab.setSettings(blob.get('integrate', {}), method=method)
         m = self.measurementTab
         d = blob.get('measurement', {})
         m.tempEdit.setText(d.get('temperatures', ''))
@@ -8941,9 +10254,36 @@ class MainWindow(QtWidgets.QMainWindow):
     def _autoload(self):
         try:
             with open(self.configPath(), 'r') as fh:
-                self.applyConfig(json.load(fh))
+                blob = json.load(fh)
         except (IOError, OSError, ValueError):
-            pass
+            return
+        self.applySettingsFile(blob, self.configPath())
+
+    def applySettingsFile(self, blob, path, method=False):
+        """Apply settings read from `path`, whatever is in them: what is not of the kind the window writes takes its
+        default, and if they still cannot be applied, all take their defaults. The message says which. Returns it, or
+        '' when all were used. With method (Load settings..., not the start) the Integrate tab takes the saved method."""
+        defaults = self.configDict()
+        name = os.path.basename(path)
+        if isinstance(blob, dict):
+            blob, bad = checkedSettings(blob, defaults)
+            note = 'settings in %s: %s could not be used, the defaults are used instead' % (name, ', '.join(bad))
+        else:
+            blob, bad = dict(defaults), True
+            note = 'settings in %s: the file holds no settings, the defaults are used' % name
+        try:
+            self.applyConfig(blob, method)
+        except Exception:
+            failure = traceback.format_exc()
+            sys.stderr.write(failure)
+            self.applyConfig(defaults)
+            bad = True
+            note = 'settings in %s could not be applied (%s), the defaults are used' % (name, failure.strip().splitlines()[-1])
+        if not bad:
+            return ''
+        sys.stderr.write(note + '\n')
+        self.status.showMessage(note, 60000)
+        return note
 
     def saveUB(self, path=None):
         """The UB in use, with the cell and the geometry it belongs to, as JSON."""
@@ -8979,10 +10319,14 @@ class MainWindow(QtWidgets.QMainWindow):
                 blob = json.load(fh)
             ub = np.asarray(blob['UB'], dtype=float).reshape(3, 3)
             cell = [float(c) for c in blob['unitCell']]
+            height, zero = float(blob.get('sampleHeight_m', 0.0)), float(blob.get('twoThetaZero_deg', 0.0))
         except (IOError, OSError, ValueError, KeyError, TypeError) as exc:
             errorBox(self, APP_NAME, 'Could not read a UB from that file:\n%s' % exc)
             return
+        # checked before anything is set
         problem = zebraUB.problem(ub / (2.0 * np.pi), cell, placeholder=False)
+        if not problem and not (np.isfinite(height) and np.isfinite(zero)):
+            problem = 'the sample height and the 2theta zero must be finite numbers'
         if problem:
             errorBox(self, APP_NAME, '%s: %s.\n\nIt is not applied.' % (os.path.basename(path), problem))
             return
@@ -8993,15 +10337,58 @@ class MainWindow(QtWidgets.QMainWindow):
                          'wavelength, but a refined cell or zero may)' % (blob['wavelength'], df.wavelength))
         if list(blob.get('files', [])) != [os.path.basename(d.fileName) for d in self.ds]:
             notes.append('it was saved for other files; it only holds if the crystal has not been touched since')
+        # (ZEBRA) the panel calibration the UB was refined on, when it is not the one in use
+        calibration = None
+        if not flatPanel.CYLINDER and blob.get('panelCalibration') is not None:
+            try:
+                calibration = flatPanel.readCalibration(blob['panelCalibration'], self.ds)
+            except (TypeError, ValueError) as exc:
+                notes.append('its panel calibration cannot be put on these files (%s); the UB goes on the calibration in use'
+                             % exc)
+            else:
+                if flatPanel.sameCalibration(calibration, flatPanel.CALIBRATION):
+                    calibration = None
         if notes and not confirmBox(self, APP_NAME, 'About this UB:\n- ' + '\n- '.join(notes) + '\n\nApply it?'):
             return
+        if calibration is not None and not confirmBox(
+                self, APP_NAME, '%s was saved with another calibration of the panel than the one in use:\n'
+                '  in the file: %s\n  in use:      %s\n\nPut the calibration of the file on the loaded files before the UB, so '
+                'that the UB is on the panel it was refined on?\n(No: the UB goes on the calibration in use.)'
+                % (os.path.basename(path), flatPanel.describe(calibration), flatPanel.describe(flatPanel.CALIBRATION))):
+            calibration = None
+        # what applying the UB changes, given back if it fails (applyToDataSet itself changes nothing then)
+        before = [(d.sampleOffsetZ, d.twoThetaOffset, flatPanel.calibrationOf(d) if hasattr(d, 'panelGeometry') else None)
+                  for d in self.ds]
+        beforeCalibration, beforeNote = dict(flatPanel.CALIBRATION), getattr(self, 'calibrationNote', '')
+        if calibration is not None:
+            try:
+                with Busy(self, 'putting the panel calibration of the UB file on the files'):
+                    for d in self.ds:
+                        flatPanel.recalibrate(d, calibration)
+            except Exception:
+                reportException(self, 'Putting the panel calibration of the UB file on the files')
+                return
+            # every file loaded later is made the same way, and the status line says so (provisional)
+            flatPanel.CALIBRATION.clear()
+            flatPanel.CALIBRATION.update(calibration)
+            self.calibrationNote = flatPanel.note([d.panelGeometry for d in self.ds if hasattr(d, 'panelGeometry')])
+            self.refreshStatus()
         try:
             projection = blob.get('projection') or UB.planeVectors(ub)
             for d in self.ds:
-                d.sampleOffsetZ = float(blob.get('sampleHeight_m', 0.0))
-                d.twoThetaOffset = float(blob.get('twoThetaZero_deg', 0.0))
+                d.sampleOffsetZ = height
+                d.twoThetaOffset = zero
             UB.applyToDataSet(self.ds, {'ub': ub, 'cell': cell}, projection[0], projection[1])
         except Exception:
+            for d, (h, z, _calibration) in zip(self.ds, before):
+                d.sampleOffsetZ, d.twoThetaOffset = h, z
+            if calibration is not None:         # (ZEBRA) and the calibration put on for this UB
+                for d, (_h, _z, old) in zip(self.ds, before):
+                    flatPanel.recalibrate(d, old)
+                flatPanel.CALIBRATION.clear()
+                flatPanel.CALIBRATION.update(beforeCalibration)
+                self.calibrationNote = beforeNote
+                self.refreshStatus()
             reportException(self, 'Loading the UB')
             return
         s = self.sampleTab
@@ -9024,10 +10411,15 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         try:
             with open(path, 'r') as fh:
-                self.applyConfig(json.load(fh))
-            self._status('settings loaded')
+                blob = json.load(fh)
         except (IOError, OSError, ValueError) as exc:
             errorBox(self, APP_NAME, 'Could not load settings:\n%s' % exc)
+            return
+        note = self.applySettingsFile(blob, path, method=True)
+        if note:
+            noteBox(self, APP_NAME, note[0].upper() + note[1:] + '.')
+        else:
+            self._status('settings loaded')
 
     def closeEvent(self, event):
         # the measurement log and the regions live in the settings; a window

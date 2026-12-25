@@ -540,3 +540,56 @@ def test_refine_peak_on_a_synthetic_peak():
     out = dmccore.refinePeak(None, start, cutter=flat)
     assert not out['ok'] and np.allclose(out['q'], start), str(out['q'])
     assert all('error' in c for c in out['cuts'].values()), 'and says so'
+
+
+
+class _Plane(object):
+    """A stand-in for a Sample: calculateHKLToQxQyQz from a table, every other hkl far out of the plane."""
+
+    def __init__(self, table):
+        self.table = table
+
+    def calculateHKLToQxQyQz(self, H, K, L):
+        return np.asarray(self.table.get((H, K, L), (0.0, 0.0, 100.0)), dtype=float)
+
+
+def _scattered(Ki, gamma, z, radius=0.8):
+    """Q (A3 = 0) of the beam scattered to the in-plane angle gamma (deg) and to the height z (m) on the cylinder of
+    radius `radius`, as seen from the centre: k_f = Ki (sin gamma cos nu, cos gamma cos nu, sin nu), tan nu = z / R."""
+    nu, g = np.arctan2(z, radius), np.deg2rad(gamma)
+    return np.array([Ki * np.sin(g) * np.cos(nu), Ki * np.cos(g) * np.cos(nu) - Ki, Ki * np.sin(nu)])
+
+
+def test_the_planner_keeps_what_reaches_the_detector_by_its_in_plane_angle():
+    """Ported from DMC to ZEBRA's DMC code: the planner kept a reflection when its |Q| was
+    inside the shell of the detector's 2theta range. The detector covers a range of the in-plane angle A4 (cos 2theta =
+    cos A4 cos nu): out of the plane a reflection just outside that range has its 2theta inside it, and was listed
+    though it misses the detector. Hand-made positions on a detector from 10 to 120 deg, 0.095 m up (nu = 6.8 deg)."""
+    Ki, radius = 2.0, 0.8
+    qMin, qMax = dmccore.qRange(np.array([-10.0, -120.0]), Ki)
+    gammas = {(1, 0, 0): 9.5, (0, 1, 0): 120.15, (1, 1, 0): 60.0, (2, 0, 0): 10.5, (0, 2, 0): 119.5}
+    sample = _Plane(dict((hkl, _scattered(Ki, gamma, 0.095, radius)) for hkl, gamma in gammas.items()))
+    for hkl in ((1, 0, 0), (0, 1, 0)):          # off the detector, and yet 2theta inside its range
+        assert qMin < np.linalg.norm(sample.calculateHKLToQxQyQz(*hkl)) < qMax, hkl
+    refl = dmccore.reachableReflections(sample, Ki, qMin, qMax, radius=radius, hklMax=(2, 2, 0))
+    assert sorted((r['H'], r['K'], r['L']) for r in refl) == [(0, 2, 0), (1, 1, 0), (2, 0, 0)], refl
+    for r in refl:
+        assert abs(abs(r['A4']) - gammas[(r['H'], r['K'], r['L'])]) < 1e-6, r       # the converter gives A4 a sign
+
+
+def test_the_planner_sees_the_detector_from_where_the_sample_is():
+    """Ported from DMC to ZEBRA's DMC code: the heights the detector covers were taken as
+    +-0.1024 m about the centre, but a sample at the height h sees them from h: from -0.1024 - h to 0.1024 - h.
+    Hand-made positions at A4 = 60 deg, 0.095 m up, 0.095 m down and 0.090 m up as seen from the centre (all on the
+    detector from there)."""
+    Ki, radius = 2.0, 0.8
+    qMin, qMax = dmccore.qRange(np.array([-10.0, -120.0]), Ki)
+    sample = _Plane(dict((hkl, _scattered(Ki, 60.0, z, radius)) for hkl, z in
+                         (((1, 0, 0), 0.095), ((0, 1, 0), -0.095), ((1, 1, 0), 0.090))))
+
+    def kept(height):
+        return sorted((r['H'], r['K'], r['L']) for r in dmccore.reachableReflections(
+            sample, Ki, qMin, qMax, radius=radius, hklMax=(1, 1, 0), height=height))
+    assert kept(0.0) == [(0, 1, 0), (1, 0, 0), (1, 1, 0)]
+    assert kept(0.010) == [(0, 1, 0), (1, 1, 0)]        # 0.095 + 0.010 is above the top at 0.1024
+    assert kept(-0.010) == [(1, 0, 0), (1, 1, 0)]       # -0.095 - 0.010 is below the bottom

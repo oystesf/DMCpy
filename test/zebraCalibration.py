@@ -32,8 +32,8 @@ def test_the_distance_is_the_files_changed_by_20_mm_less_file_by_file_and_a_type
         assert all(source == 'file' for key, (_used, _file, source) in df.panelGeometry.items() if key != 'distance')
         assert df.status == flatPanel.status('distance = file - 20 mm (provisional): 518 mm from 538 mm')
     np.testing.assert_array_equal(plain.Q, empty.Q)
-    may = arm(tmp_path, 24.0, 5.0, 561.0, 'zebra2026n000003.hdf')
-    assert may.radius == 0.541 and flatPanel.note([plain.panelGeometry, may.panelGeometry]) == \
+    other = arm(tmp_path, 24.0, 5.0, 561.0, 'zebra2026n000003.hdf')
+    assert other.radius == 0.541 and flatPanel.note([plain.panelGeometry, other.panelGeometry]) == \
         'distance = file - 20 mm (provisional): 518 mm from 538 mm, 541 mm from 561 mm'
     set_ = arm(tmp_path, 24.0, 5.0, 538.0, panelCalibration={'distanceChange': -15})
     assert set_.radius == 0.523 and set_.panelGeometry['distance'] == (523.0, 538.0, 'calibration')
@@ -69,7 +69,7 @@ def test_the_detector_calibration_pop_up_sets_reloads_says_and_is_remembered(win
 
 
 def test_an_old_typed_distance_in_the_saved_settings_is_not_used_and_said(window, tmp_path):
-    # the settings of the earlier test copies hold "distance": 519.0, which a May scan (561 mm) must not get
+    # the settings of the earlier test copies hold "distance": 519.0, which a scan (561 mm) must not get
     window.applyConfig(dict(window.configDict(), panelCalibration={'distance': 519.0, 'gamma0': 0.25}))
     assert flatPanel.CALIBRATION == {'gamma0': 0.25} and window.complaints == []
     said = window.statusLabel.text() + ' ' + window.statusBar().currentMessage()
@@ -110,4 +110,4 @@ def test_a_stored_cell_one_percent_off_its_UB_gives_the_cell_of_the_UB_and_says_
     assert window.sampleTab.ubApplied
     np.testing.assert_allclose(window.sampleTab.unitCell(), CELL, atol=1e-3)
     np.testing.assert_allclose(np.ravel(window.ds[0].sample.unitCell)[:6], CELL, atol=1e-3)
-    assert 'cell of the UB used, 7.4 7.4 4.2 90 90 120; zebra2026n000001.hdf stores 7.474 7.4 4.2 90 90 120' in window.statusLabel.text()
+    assert 'cell of the UB used, 7 7 4 90 90 120; zebra2026n000001.hdf stores 7.07 7 4 90 90 120' in window.statusLabel.text()

@@ -18,7 +18,7 @@ therefore gives
   scale  the factor between the true row heights and those the data file was
          loaded with: 1 if the rows are where DMCpy has them.
 
-Measured on MnS (DMC, July 2022, six files, six lines each): z0 = +4.6(1) mm,
+Measured on the tutorial powder files (DMC, July 2022, six files, six lines each): z0 = +4.6(1) mm,
 scale 1.004(2) with the rows 1.6 mm apart.
 
 A height of a few millimetres does not change a powder pattern visibly (the

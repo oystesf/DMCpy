@@ -41,7 +41,7 @@ def test_UB_keeps_its_rows_and_is_not_scaled():
 
 def test_cell_and_hkl():
     s = load(zebraFile())
-    np.testing.assert_allclose(s.cell, [7.4, 7.5, 4.2, 90, 91, 120])
+    np.testing.assert_allclose(s.cell, [7.0, 7.1, 4.0, 90, 91, 120])
     np.testing.assert_allclose(s.hkl, [1, -2, .5])
 
 
@@ -53,7 +53,7 @@ def test_monitor_and_time_per_frame():
 
 def test_texts():
     s = load(zebraFile())
-    assert (s.name, s.title, s.startTime) == ('crystal', 'a title', '2026-05-26 15:46:53')
+    assert (s.name, s.title, s.startTime) == ('crystal', 'a title', '2000-01-01 12:00:00')
 
 
 def test_temperature_is_a_log_and_is_not_spread_over_the_frames():

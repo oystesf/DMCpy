@@ -186,3 +186,27 @@ def test_the_window_gives_the_arm_of_the_first_file(window, tmp_path):
     assert dmccore.qRange(two.twoTheta, two.Ki)[1] < expected[0]
     load(window, two, one)
     assert dmccore.qRange(two.twoTheta, two.Ki) == expected
+
+
+def test_the_planner_follows_the_centring_of_the_ub_tab(window, tmp_path):
+    """The centring is taken from the UB tab: the Planner tab listed reflections the
+    centring forbids. With I only h + k + l even, with R only -h + k + l a multiple of 3, with P all; with the UB of the
+    file and with the typed cell."""
+    load(window, scan(tmp_path))
+    window.sampleTab.ubApplied = True                   # the file's UB, as after Apply UB
+    planner, ub = window.plannerTab, window.ubTab
+
+    def listed():
+        planner.reflections = []
+        planner.compute()
+        return [(int(round(r['H'])), int(round(r['K'])), int(round(r['L']))) for r in planner.reflections]
+    for mode in (0, 1):
+        planner.orientCombo.setCurrentIndex(mode)
+        ub.centring.setCurrentText('P')
+        every = listed()
+        assert sum(1 for hkl in every if sum(hkl) % 2) > 3 and sum(1 for h, k, l in every if (-h + k + l) % 3) > 3, (mode, every)
+        ub.centring.setCurrentText('I')
+        assert listed() == [hkl for hkl in every if sum(hkl) % 2 == 0], mode
+        ub.centring.setCurrentText('R')
+        assert listed() == [(h, k, l) for h, k, l in every if (-h + k + l) % 3 == 0], mode
+    assert window.complaints == []

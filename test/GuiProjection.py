@@ -1013,7 +1013,9 @@ def test_adding_the_difference_to_the_shift_makes_the_list_match_what_was_found(
         assert 'add to the shift' in t.report.toPlainText() and 'add to the shift' in t.a3Shift.toolTip()
 
 
-def test_the_limit_of_indices_is_for_typed_vectors_only():
+def test_the_limit_of_indices_holds_in_every_mode():
+    """A search over more than a million indices is refused with the orientation and the wavelength of the files as
+    well, not only with typed vectors; one of normal size still runs."""
     win = window(True)
     if win is None:
         return skip('no Qt binding or no tutorial scans')
@@ -1021,15 +1023,17 @@ def test_the_limit_of_indices_is_for_typed_vectors_only():
     t = win.plannerTab
     original = dmccore.hklBounds, dmccore.reachableReflections
     searched = []
-    dmccore.hklBounds = lambda sample, qMax: (100, 100, 100)
     dmccore.reachableReflections = lambda *a, **kw: searched.append(1) or []
     try:
         with boxes() as (complaints, asked):
             t.orientCombo.setCurrentIndex(0)
+            quiet(t.compute)                           # the bounds of the files themselves: searched
+            assert not any('indices' in c for c in complaints) and searched == [1], (complaints, searched)
+            dmccore.hklBounds = lambda sample, qMax: (100, 100, 100)
             quiet(t.compute)
-            assert not any('indices' in c for c in complaints) and searched == [1]
+            assert searched == [1] and sum('indices' in c for c in complaints) == 1, (complaints, searched)
             cellMode(win, p1='1 1 0', p2='0 0 1', wavelength='2.4')
             quiet(t.compute)
-            assert searched == [1] and any('indices' in c for c in complaints)
+            assert searched == [1] and sum('indices' in c for c in complaints) == 2, (complaints, searched)
     finally:
         dmccore.hklBounds, dmccore.reachableReflections = original

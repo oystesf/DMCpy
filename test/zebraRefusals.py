@@ -21,7 +21,7 @@ from DMCpyZEBRA.zebraLoader import ZebraFileError
 from zebrafile import onDisk
 
 D = 'entry1__ZEBRA__area_detector2__'
-CELL = [7.4, 7.4, 4.2, 90.0, 90.0, 120.0]
+CELL = [7.0, 7.0, 4.0, 90.0, 90.0, 120.0]                  # made up
 BI = dict(mode='bi', omega=12.0, chi=20.0, phi=40.0 + 0.5 * np.arange(12))
 PIXEL = (64, 128)
 
@@ -204,6 +204,30 @@ def test_the_mean_of_one_file_is_put_on_files_with_other_crystal_angles(tmp_path
     assert (second.counts < 0).any()
 
 
+@pytest.mark.parametrize('where', ['first file', 'second file'])
+def test_a_first_step_whose_monitor_cannot_be_used_leaves_the_mean_background_whole(tmp_path, where):
+    """Ported from DMC: the mean of a range was put on every step from the monitor of step 0, so a zero
+    there made every step of that file NaN. The other steps are what was counted less the mean per monitor times their
+    monitor, by hand: mean(counts of the usable steps of the range) / mean(their monitors)."""
+    monitor = 900.0 + 20.0 * np.arange(12)
+    spoilt = monitor.copy()
+    spoilt[0] = 0.0
+    first = made(tmp_path, 'zebra2026n000001.hdf', **{D + 'data': small(12, 1),
+                                                      'entry1__control__Monitor': np.float32(spoilt if where == 'first file' else monitor)})
+    second = made(tmp_path, 'zebra2026n000002.hdf', **{D + 'data': small(12, 2),
+                                                       'entry1__control__Monitor': np.float32(spoilt)})
+    quiet(DataSet.DataSet([first, second]).subtractBkgRange, 0, 4)
+    raw1, raw2 = small(12, 1).swapaxes(1, 2).astype(float), small(12, 2).swapaxes(1, 2).astype(float)
+    taken = [1, 2, 3] if where == 'first file' else [0, 1, 2, 3]
+    mean = raw1[taken].mean(axis=0) / np.float32(monitor)[taken].astype(float).mean()
+    for df, raw, m in ((first, raw1, spoilt if where == 'first file' else monitor), (second, raw2, spoilt)):
+        good = np.flatnonzero(np.float32(m) > 0)
+        counts = np.asarray(df.counts, dtype=float)
+        assert np.isfinite(counts[good]).all(), (df.fileName, where)
+        np.testing.assert_allclose(counts[good], raw[good] - mean[None] * np.float32(m)[good, None, None].astype(float), rtol=1e-5, atol=1e-6)
+        assert df.mask[0].all() == (m[0] == 0.0)
+
+
 # --- 4. what takes the pixels without the cuts
 
 def hot(folder, **arguments):
@@ -249,7 +273,8 @@ def test_the_search_finds_the_spot_and_not_the_wrong_frame(tmp_path):
 # --- 5. the UB of the file
 
 BAD = {'placeholder': (PLACEHOLDER, 'placeholder'), 'other cell': (dict(GOOD, **{'entry1__sample__cell': np.array([9.0, 9.0, 9.0, 90, 90, 90])}), 'does not belong'),
-       'singular': (dict(GOOD, **{'entry1__sample__UB': np.ones(9)}), 'singular'), 'zero': (dict(GOOD, **{'entry1__sample__UB': np.zeros(9)}), 'singular')}
+       'singular': (dict(GOOD, **{'entry1__sample__UB': np.ones(9)}), 'singular'), 'zero': (dict(GOOD, **{'entry1__sample__UB': np.zeros(9)}), 'singular'),
+       'left-handed': (dict(GOOD, **{'entry1__sample__UB': (np.diag([1.0, 1.0, -1.0]) @ UB0).ravel()}), 'left-handed')}
 IN_HKL = {'cut1D': lambda ds, rlu: ds.cut1D([0.1, 0, 0], [1.0, 0, 0], rlu=rlu),
           'plotCut1D': lambda ds, rlu: ds.plotCut1D(np.array([0.1, 0, 0]), np.array([1.0, 0, 0]), rlu=rlu),
           'cutQPlane': lambda ds, rlu: ds.cutQPlane([np.zeros(3), np.array([1.0, 0, 0]), np.array([0, 1.0, 0])], 0.2, dQx=0.05, dQy=0.05, rlu=rlu),
@@ -408,7 +433,7 @@ def test_one_bad_frame_does_not_blank_the_picture(tmp_path):
 
 # --- 8. a cell or a UB that cannot be one
 
-@pytest.mark.parametrize('cell', [[0.0, 7.4, 4.2, 90, 90, 120], [7.4, 7.4, 4.2, 90, 90, 200.0], [np.nan] * 6, [0.0] * 6])
+@pytest.mark.parametrize('cell', [[0.0, 7.0, 4.0, 90, 90, 120], [7.0, 7.0, 4.0, 90, 90, 200.0], [np.nan] * 6, [0.0] * 6])
 def test_an_impossible_cell_does_not_stop_the_loading(tmp_path, cell):
     if np.isnan(cell).any():
         p = path(tmp_path, **GOOD)
@@ -578,6 +603,101 @@ def test_the_detector_tab_leaves_out_what_cannot_be_used(window, tmp_path):
             assert np.isnan(picture(window)[~lit]).all()
 
 
+def test_a_frame_whose_monitor_is_zero_is_said_after_loading_and_left_out_of_the_detector_tab(window, tmp_path):
+    """Ported from DMC: the loader's warning went to the console only. ZEBRA says it in the box after loading,
+    and the summed picture is that of the other frames: the sum of 1..12 less 5."""
+    lit = ~flatPanel.edgeMask()
+    df = made(tmp_path, **dict(numbered(12), **monitorWith(12, f4=0.0)))
+    load(window, df)
+    assert window.complaints == [] and len(window.notes) == 1
+    assert 'zebra2026n000001.hdf' in window.notes[0] and 'monitor' in window.notes[0].lower(), window.notes
+    tab = window.detectorTab
+    tab.logBox.setChecked(False)
+    tab.sumBox.setChecked(True)
+    quiet(tab._replot)
+    np.testing.assert_allclose(picture(window)[lit], sum(range(1, 13)) - 5)
+    assert '1 left out' in tab.a3Label.text()
+
+
+def brightest(mesh):
+    """The middle (x, y) of the brightest cell of a pcolormesh."""
+    values = np.ma.filled(np.ma.array(mesh.get_array(), dtype=float), np.nan).ravel()
+    corners = np.asarray(mesh.get_coordinates())
+    row, column = np.unravel_index(np.nanargmax(values), (corners.shape[0] - 1, corners.shape[1] - 1))
+    return corners[row:row + 2, column:column + 2].reshape(-1, 2).mean(axis=0)
+
+
+def spotAbove(folder):
+    """A file with a spot above the beam in every frame, and the row and column of the spot."""
+    data = np.ones((12, 256, 128), dtype=np.uint32)
+    data[:, 126:131, 106:111] = 500
+    df = made(folder, **{D + 'data': data})
+    image = np.asarray(df.intensitySliced(0), dtype=float).reshape(df.countShape[1:])
+    row, column = np.unravel_index(np.argmax(image), image.shape)
+    assert df.nuPixel[row, column] > 5.0 and df.pixelPosition[2, row, column] > 0.05
+    return df, row, column
+
+
+def test_a_spot_above_the_beam_is_in_the_upper_half_of_both_tabs_and_the_detector_tab_says_gamma(window, tmp_path):
+    """The Detector tab drew minus the pixel height upward, the panel upside down against the
+    Interactive tab, and called gamma 2theta, which it is not with the arm lifted (cos 2theta = cos gamma cos nu)."""
+    df, row, column = spotAbove(tmp_path)
+    load(window, df)
+    tab = window.detectorTab
+    for summed in (False, True):
+        tab.sumBox.setChecked(summed)
+        quiet(tab._replot)
+        axes = tab._mesh.axes
+        x, y = brightest(tab._mesh)
+        low, high = axes.get_ylim()
+        assert low < high and y > (low + high) / 2 and y > 0
+        np.testing.assert_allclose([x, y], [-df.twoTheta[row, column], df.nuPixel[row, column]], atol=1.0)
+        assert axes.get_xlabel() == 'gamma (deg)' and axes.get_ylabel() == 'nu (deg)'
+    assert 'gamma' in tab.info.toPlainText() and 'twoTheta' not in tab.info.toPlainText()
+    quiet(window.interactiveTab.rebuild)
+    axes = window.interactiveTab.viewer.ax_singleStep
+    x, y = brightest(axes._pcolormesh)
+    low, high = axes.get_ylim()
+    assert window.complaints == [] and low < high and y > (low + high) / 2 and y > 0
+
+
+def test_the_detector_tab_of_dmc_stands_the_way_the_interactive_tab_does(window, tmp_path, monkeypatch):
+    """DMC's Detector tab drew verticalPosition upward, minus the
+    pixel height the Interactive tab draws, so the picture stood upside down. Upward is now the height of the pixel,
+    summed and for one step."""
+    df, row, column = spotAbove(tmp_path)
+    load(window, df)
+    monkeypatch.setattr(flatPanel, 'CYLINDER', True)
+    tab = window.detectorTab
+    quiet(tab._describe)
+    for summed in (False, True):
+        tab.sumBox.setChecked(summed)
+        quiet(tab._replot)
+        axes = tab._mesh.axes
+        x, y = brightest(tab._mesh)
+        low, high = axes.get_ylim()
+        assert abs(x - abs(df.twoTheta[row, column])) < 1.0 and abs(y - df.pixelPosition[2, row, column]) < 0.005
+        assert y > 0 and low < high and y > (low + high) / 2
+        assert axes.get_xlabel() == r'$2\theta$ (deg)' and axes.get_ylabel() == 'height (m)'
+    text = tab.info.toPlainText()
+    assert 'twoTheta' in text and 'height' in text and 'vertical' not in text
+    assert window.complaints == []
+
+
+@pytest.mark.parametrize('cylinder', [False, True])
+def test_the_interactive_tab_calls_the_angle_along_the_zebra_panel_gamma(window, tmp_path, monkeypatch, cylinder):
+    """The viewer's own x label is '2Theta [deg]'; along the flat panel it is gamma, which is
+    not 2theta once the arm is lifted. DMC's label is left as it was."""
+    load(window, made(tmp_path))
+    monkeypatch.setattr(flatPanel, 'CYLINDER', cylinder)
+    quiet(window.interactiveTab.rebuild)
+    viewer = window.interactiveTab.viewer
+    assert window.complaints == [] and viewer is not None
+    want = '2Theta [deg]' if cylinder else 'gamma [deg], middle row'
+    assert viewer.ax_singleStep.get_xlabel() == want and viewer.ax_alphaIntegrated.get_xlabel() == want
+    assert viewer.ax_singleStep.get_ylabel() == 'nu [deg], middle column'
+
+
 @pytest.mark.parametrize('arguments', [dict(omega=10.0 + 0.05 * np.arange(12)), dict(omega=omegaWith(12, f11=10.0))])
 def test_the_interactive_tab_opens_for_short_scans_and_scans_with_a_wrong_end(window, tmp_path, arguments):
     load(window, made(tmp_path, **arguments))
@@ -736,3 +856,56 @@ def test_a_turn_of_the_angle_does_not_matter(tmp_path):
 def test_nothing_is_predicted_for_a_bisecting_scan(tmp_path):
     df = made(tmp_path, **BI)
     assert dmccore.predictedInScan(df, at(df, 64, 128, 5)) == {}
+
+
+def test_a_number_too_large_is_refused_like_any_other_wrong_number(window):
+    """Found on DMC, here on ZEBRA: "1e400 0 0" typed as a vector, a propagation vector or a
+    reflection to integrate raised OverflowError out of the button (the parsers caught ValueError and ZeroDivisionError
+    only: 1e400 is a Fraction but no float). It is refused with the message a mistyped number gets."""
+    gui = window.gui
+    for text in ('1e400 0 0', '0 -1e999 1/3'):
+        with pytest.raises(ValueError, match='expected 3 numbers'):
+            gui.parseVector(text)
+    sample, tab = window.sampleTab, window.integrateTab
+    sample.propagation.setText('1e400 0 0')
+    assert sample.typedVectors() is None
+    assert len(window.complaints) == 1 and 'three numbers' in window.complaints[-1], window.complaints
+    sample.propagation.setText('')
+    tab.fromTyped.setChecked(True)
+    tab.typedEdit.setPlainText('1 1 0\n1e400 0 0')
+    assert tab.reflections() is None
+    assert len(window.complaints) == 2 and 'three numbers' in window.complaints[-1], window.complaints
+
+
+def test_darker_makes_the_picture_darker_and_brighter_brighter(window, tmp_path):
+    """Found on DMC, here on ZEBRA: "darker" pulled the top of the colour scale down, so that
+    more of the picture reached the brightest colour, and "brighter" pushed it up: the picture went the other way, in
+    the Detector and the Interactive tabs. "darker" raises the top of the scale now, "brighter" lowers it; the bottom
+    stays."""
+    gui = window.gui
+    load(window, made(tmp_path, omega=omegaWith(12), **numbered(12)))
+    det, tab = window.detectorTab, window.interactiveTab
+
+    def button(widget, text):
+        found = [b for b in widget.findChildren(gui.QtWidgets.QPushButton) if b.text() == text]
+        assert len(found) == 1, (text, len(found))
+        return found[0]
+    for log in (False, True):
+        det.logBox.setChecked(log)
+        quiet(det._replot)
+        for text, higher in (('darker', True), ('brighter', False)):
+            lo, hi = det._mesh.get_clim()
+            button(det, text).click()
+            new = det._mesh.get_clim()
+            assert abs(new[0] - lo) < 1e-3 and (new[1] > hi if higher else new[1] < hi), (text, log, (lo, hi), new)
+    quiet(tab.rebuild)
+    assert tab.viewer is not None
+    panels = [axes for _name, axes, _setter in tab._targetPanels()]
+    assert panels
+    for text, higher in (('darker', True), ('brighter', False)):
+        before = [tab._clim(axes) for axes in panels]
+        button(tab, text).click()
+        after = [tab._clim(axes) for axes in panels]
+        for (lo, hi), (newLo, newHi) in zip(before, after):
+            assert abs(newLo - lo) <= 1e-9 * max(abs(lo), 1) and (newHi > hi if higher else newHi < hi), (text, lo, hi, newHi)
+    assert window.complaints == []

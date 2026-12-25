@@ -12,3 +12,4 @@ data/
 *.hdf
 *.npz
 *.png
+test/realScans.json

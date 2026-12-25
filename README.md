@@ -50,20 +50,25 @@ and the table says so. On ZEBRA the vertical radius of the regions is 0.24 1/Å 
 shows three methods, shape, 3D Gaussian and intArea:
 
 - **shape** (the default on ZEBRA): an ellipsoid of the spot's own shape, three standard deviations wide and tilted as the
-  spot is, from the moments of the spot in A3, row and column. The background is the mean of the shell out to 4.5. Weak
-  reflections take the shape of the strong ones around them on the panel, not their own, so that they are not biased.
-  The sum is divided by the share of a Gaussian spot of that shape it holds (0.958). The 3 and 4.5 are settings.
+  spot is, from the moments of the spot in A3, row and column; along A3 it reaches at least 4.5 standard deviations and 2.5
+  scan steps to each side, because the tails of real spots reach that far. The background is the mean of the shell out to
+  4.5. Weak reflections take the shape of the strong ones around them on the panel, not their own, so that they are not
+  biased. The sum is divided by the share of a Gaussian spot of that shape it holds (0.958 within 3 standard deviations).
+  The 3 and 4.5 are settings.
   *Limit:* for a strong spot that sets its own region, the error of shape is about 18 % too small, because the region
   follows the counting noise (forward model with noise, 200 draws). It is not corrected.
-- **3D Gaussian**: a tilted Gaussian on a flat background fitted out to 4.5 standard deviations; the intensity is its
-  volume, with the error of the fit. Its errors are right in the same test.
+- **3D Gaussian**: a tilted Gaussian on a flat background fitted out to 4.5 standard deviations (of the region of shape);
+  the intensity is its volume, with the error of the fit. Its errors are right in the same test.
 - **intArea**: DMCpy's method after pyzebra's int_area, with a window from three radii in 1/Å: the rocking curve summed above
   a straight background, so that results can be compared with point-detector processing.
 
 DMCpy's other methods, **box**, **ellipsoid**, **profile** and **adaptive**, are under Settings ("other methods"), for checks;
 chosen there, one of them is the method, and the table, the report and the title of an exported .int say which. With "all
 methods" and "every method on selected" all seven are used. A window from the radii that leaves no background inside the scan
-gives no intensity and the flag "noBackground".
+gives no intensity and the flag "noBackground". intArea and profile keep their number then only when the fitted line rests on
+at least 3 steps beyond 2 fitted widths on each side of the peak; the result and the rocking curve say so. Where no
+reflection is located in the files integrated together, adaptive takes the full box of the radii for every reflection, and
+the report and the status line say so and name the files.
 
 Real spots have wings that a Gaussian has not; the shell takes them as background. On the spots tried, shape held about
 0.9 of a box large enough for the whole spot. A constant share cancels in the scale factor of a refinement.

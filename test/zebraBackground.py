@@ -8,7 +8,7 @@ import warnings
 import numpy as np
 import pytest
 
-from DMCpyZEBRA import DataFile, DataSet, UB, zebraUB
+from DMCpyZEBRA import DataFile, DataSet, UB, flatPanel, zebraUB
 from DMCpyZEBRA.gui import dmccore
 from zebraRefusals import (BI, CELL, D, GOOD, IN_HKL, PIXEL, PLACEHOLDER, UB0, at, load, made, monitorWith, numbered, omegaWith, pair, path, quiet,
                            scanAndLoad, small, viewer, window)
@@ -241,7 +241,8 @@ def test_the_label_gives_the_frame_of_the_file(tmp_path):
         assert shown.data[step][PIXEL[1], PIXEL[0]] == frame + 1
         text = shown.indexSlider._format(step)
         assert 'frame %d)' % frame in text and 'step %d,' % step in text
-    assert 'frame 7' in shown.format_coord_alphaSum(0.0, 4.0) and 'frame 7' in shown.format_coord_twoThetaSum(0.0, 4.0)
+    # the panel summed over 2theta has the scan step along x and nu up (turned 90 degrees, cc240e3)
+    assert 'frame 7' in shown.format_coord_alphaSum(0.0, 4.0) and 'frame 7' in shown.format_coord_twoThetaSum(4.0, 0.0)
     plt.close('all')
 
 
@@ -276,7 +277,7 @@ def test_both_sentences_stand_there_when_both_are_loaded(window, tmp_path):
 
 # --- 3, 4. a cell and a UB at loading
 
-OTHER = [7.4 * 1.01, 7.4 * 1.01, 4.2 * 0.99, 90.0, 90.0, 120.0]
+OTHER = [CELL[0] * 1.01, CELL[1] * 1.01, CELL[2] * 0.99, 90.0, 90.0, 120.0]
 
 
 def test_a_cell_near_that_of_the_file_changes_the_UB_as_it_does_after_loading(tmp_path):
@@ -383,7 +384,107 @@ def test_a_cubic_crystal_mounted_straight_may_have_a_UB_like_a_placeholder(windo
     assert window.sampleTab.ubApplied and window.complaints == []
 
 
-# --- 8, 9
+# --- the panel calibration a UB file was saved with
+
+CALIBRATED = {'distanceChange': -31.5, 'gamma0': 0.25}
+
+
+def angles(df):
+    return np.array(df.twoTheta), np.array(df.nuPixel), float(df.radius)
+
+
+def savedUnder(window, tmp_path, monkeypatch, calibration):
+    """A UB file saved by a window whose files were loaded with this panel calibration, and the angles of their pixels."""
+    monkeypatch.setattr(flatPanel, 'CALIBRATION', dict(calibration))
+    df = made(tmp_path)
+    load(window, df)
+    window.sampleTab.ubApplied = True                   # the file's UB, as after Apply UB
+    name = os.path.join(str(tmp_path), 'ub.json')
+    quiet(window.saveUB, name)
+    return name, angles(df)
+
+
+def loadedLater(window, tmp_path, name, calibration, answer=True):
+    """The same file loaded again with another calibration in use, then the UB file; the file as loaded before the UB."""
+    flatPanel.CALIBRATION.clear()
+    flatPanel.CALIBRATION.update(calibration)
+    df = made(tmp_path)
+    load(window, df)
+    before = angles(df)
+    window.asked.clear()
+    window.answer = answer
+    quiet(window.loadUB, name)
+    return df, before
+
+
+@pytest.mark.parametrize('answer', [True, False])
+def test_Load_UB_offers_the_panel_calibration_its_file_was_saved_with(window, tmp_path, monkeypatch, answer):
+    """Found by a crash test: a UB loaded in a session with another panel calibration was put on that panel without a
+    word, and the found peaks were indexed 1.5 times worse."""
+    name, saved = savedUnder(window, tmp_path, monkeypatch, CALIBRATED)
+    df, before = loadedLater(window, tmp_path, name, {}, answer)
+    asked, = window.asked
+    assert 'calibration' in asked and 'distance change -31.5 mm, gamma zero +0.25 deg' in asked
+    assert 'distance change -20 mm (the default)' in asked and 'before the UB' in asked
+    assert window.sampleTab.ubApplied and window.complaints == []
+    after = angles(df)
+    if answer:
+        assert flatPanel.CALIBRATION == CALIBRATED and 'gamma zero +0.25 deg (calibration, provisional)' in window.calibrationNote
+        np.testing.assert_allclose(after[0], saved[0], atol=1e-9)
+        np.testing.assert_allclose(after[1], saved[1], atol=1e-9)
+        assert after[2] == pytest.approx(saved[2]) and not np.allclose(before[0], saved[0], atol=1e-3)
+    else:
+        assert flatPanel.CALIBRATION == {}
+        np.testing.assert_allclose(after[0], before[0], atol=1e-12)
+        assert after[2] == before[2]
+
+
+@pytest.mark.parametrize('later', [CALIBRATED, {'distanceChange': -31.5 + 1e-9, 'gamma0': 0.25, 'nu0': 0.0}])
+def test_Load_UB_asks_nothing_when_the_calibration_in_use_is_that_of_its_file(window, tmp_path, monkeypatch, later):
+    name, saved = savedUnder(window, tmp_path, monkeypatch, CALIBRATED)
+    df, before = loadedLater(window, tmp_path, name, later)
+    assert window.asked == [] and window.complaints == [] and window.sampleTab.ubApplied and flatPanel.CALIBRATION == later
+    np.testing.assert_allclose(angles(df)[0], saved[0], atol=1e-6)
+
+
+def test_Load_UB_says_when_the_calibration_of_its_file_cannot_be_used_and_keeps_the_one_in_use(window, tmp_path, monkeypatch):
+    name, saved = savedUnder(window, tmp_path, monkeypatch, {})
+    with open(name) as f:
+        blob = json.load(f)
+    blob['panelCalibration'] = {'distance': 500.0}                  # settings of before the change of the distance
+    with open(name, 'w') as f:
+        json.dump(blob, f)
+    df, before = loadedLater(window, tmp_path, name, CALIBRATED)
+    asked, = window.asked
+    assert 'cannot be put on these files' in asked and 'absolute distance' in asked and 'Apply it?' in asked
+    assert flatPanel.CALIBRATION == CALIBRATED and window.sampleTab.ubApplied and window.complaints == []
+    np.testing.assert_allclose(angles(df)[0], before[0], atol=1e-12)
+
+
+def test_Load_UB_of_DMC_takes_no_panel_calibration(window, tmp_path, monkeypatch):
+    name, saved = savedUnder(window, tmp_path, monkeypatch, CALIBRATED)
+    monkeypatch.setattr(flatPanel, 'CYLINDER', True)
+    df, before = loadedLater(window, tmp_path, name, {})
+    assert window.asked == [] and flatPanel.CALIBRATION == {}
+    np.testing.assert_allclose(angles(df)[0], before[0], atol=1e-12)
+
+
+def test_Refine_UB_says_why_it_refuses_reflections_along_one_line_without_the_crash_box(window, tmp_path, monkeypatch):
+    """Found by a crash test: "UB refinement failed. ValueError: ...", with the traceback."""
+    from DMCpyZEBRA.gui import dmc_gui
+    crashes = []
+    monkeypatch.setattr(dmc_gui, 'reportException', lambda parent, what: crashes.append(what))
+    load(window, made(tmp_path))
+    ub = np.asarray(window.ds[0].sample.UB, float)
+    tab = window.ubTab
+    tab.peaks = [{'state': 'found', 'satellite': False, 'hkl': h, 'q': list(ub @ np.asarray(h, float))} for h in ([1, 0, 0], [2, 0, 0])]
+    tab._fillPeakTable()
+    quiet(tab.refineUB)
+    assert crashes == [] and len(window.complaints) == 1 and 'all along one line' in window.complaints[0]
+    assert tab.refined is None
+
+
+# --- 8, 9. the mode after loading, and chi of the files
 
 def test_the_mode_cannot_be_changed_after_loading(tmp_path):
     df = made(tmp_path)
@@ -429,3 +530,28 @@ def test_the_window_says_it_in_one_line(window, tmp_path):
     text, = window.notes
     lines = [line for line in text.splitlines() if 'chi' in line]
     assert len(lines) == 1 and 'zebra2026n000003.hdf' in lines[0] and 'left out' not in text
+
+
+def test_Load_UB_that_cannot_be_applied_leaves_the_height_zero_and_calibration_of_the_files(window, tmp_path, monkeypatch):
+    """Found on DMC, here on ZEBRA: Load UB set the height and zero of its file, and the panel
+    calibration the UB was saved with, before the UB was applied; when applying failed they stayed on the data. A height
+    that is no number is refused before anything is set; when applying fails all the same, the files get back their
+    height, zero and calibration (the failure is made up here)."""
+    name, saved = savedUnder(window, tmp_path, monkeypatch, CALIBRATED)
+    with open(name) as f:
+        blob = json.load(f)
+    for key, value, words in (('sampleHeight_m', float('nan'), 'finite'), ('sampleHeight_m', 0.002, 'Loading the UB')):
+        blob[key] = value
+        blob['twoThetaZero_deg'] = 0.1
+        with open(name, 'w') as f:
+            json.dump(blob, f)
+        if words == 'Loading the UB':
+            def broken(*args, **kwargs):
+                raise RuntimeError('applying fails (made up for this test)')
+            monkeypatch.setattr(UB, 'applyToDataSet', broken)
+        window.complaints.clear()
+        df, before = loadedLater(window, tmp_path, name, {}, answer=True)
+        assert len(window.complaints) == 1 and words in window.complaints[0], window.complaints
+        assert flatPanel.CALIBRATION == {} and flatPanel.calibrationOf(df) == {}
+        np.testing.assert_allclose(angles(df)[0], before[0], atol=1e-12)
+        assert angles(df)[2] == before[2] and float(df.sampleOffsetZ) == 0.0 and float(df.twoThetaOffset) == 0.0

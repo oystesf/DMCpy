@@ -128,8 +128,8 @@ class InteractiveViewer(object):
         self.ax_slider = self.fig.add_subplot(self.gs[1, 1:-1])
         self.ax_alphaIntegrated = self.fig.add_subplot(self.gs[2,0:3])
         self.ax_alphaIntegrated.set_title(self.axis_1_label)
-        # Share the yaxis between ax_alphaIntegrated and ax_thetaIntegrated
-        self.ax_thetaIntegrated = self.fig.add_subplot(self.gs[2,3:],sharey=self.ax_alphaIntegrated)
+        # The sum over 2theta with the scan along x and z (nu) up: the axes of the sum over z turned 90 degrees
+        self.ax_thetaIntegrated = self.fig.add_subplot(self.gs[2,3:])
         self.ax_thetaIntegrated.set_title(self.axis_2_label)
         
         
@@ -153,7 +153,8 @@ class InteractiveViewer(object):
         
         self.ax_alphaIntegrated.set_ylabel('Scan Step')
         self.ax_alphaIntegrated.set_xlabel(self.xlabel)
-        self.ax_thetaIntegrated.set_xlabel(self.ylabel)
+        self.ax_thetaIntegrated.set_xlabel('Scan Step')
+        self.ax_thetaIntegrated.set_ylabel(self.ylabel)
         
         # Sum over two theta and alpha(out of plane)
         self.IThetaIntegrated = np.nansum(self.data,axis=1)
@@ -171,7 +172,7 @@ class InteractiveViewer(object):
         # plot theta and alpha integrated intensities
 
         self.ax_alphaIntegrated._pcolormesh = self.ax_alphaIntegrated.pcolormesh(self.twoThetaExtended,self.scanStepExtended,self.IAlphaIntegrated,cmap=self.cmap)#,vmin=vmin,vmax=vmax)
-        self.ax_thetaIntegrated._pcolormesh = self.ax_thetaIntegrated.pcolormesh(self.pixelPositionExtended,self.scanStepExtended,self.IThetaIntegrated,cmap=self.cmap)#,vmin=vmin,vmax=vmax)
+        self.ax_thetaIntegrated._pcolormesh = self.ax_thetaIntegrated.pcolormesh(self.scanStepExtended,self.pixelPositionExtended,self.IThetaIntegrated.T,cmap=self.cmap)#,vmin=vmin,vmax=vmax)
         
         #self.ax_alphaIntegrated.axis('auto')
         #self.ax_thetaIntegrated.axis('auto')
@@ -189,12 +190,12 @@ class InteractiveViewer(object):
             self.fromScanValue = lambda x: np.interp(x,values,steps)
         
             # Create additional axes
-            self.secax_theta = self.ax_thetaIntegrated.secondary_yaxis('right', functions=(self.toScanValue, self.fromScanValue))
+            self.secax_theta = self.ax_thetaIntegrated.secondary_xaxis('top', functions=(self.toScanValue, self.fromScanValue))
             self.secax_alpha = self.ax_alphaIntegrated.secondary_yaxis('right', functions=(self.toScanValue, self.fromScanValue))
             ylabel = scanLabel
             if not scanValueUnit is None:
                 ylabel = ylabel+' ['+scanValueUnit+']'
-            self.secax_theta.set_ylabel(ylabel)
+            self.secax_theta.set_xlabel(ylabel)
             self.secax_alpha.set_ylabel(ylabel)
         
         
@@ -232,7 +233,7 @@ class InteractiveViewer(object):
             twoThetaSumfmt = self.ylabel + ' = {:.3f} '
             
         self.format_coord_alphaSum = lambda x,y: (alphaSumfmt + self.yformat + ' scanStep={}' ).format(x,(self.toScanValue(y)),self._stepName(y))
-        self.format_coord_twoThetaSum = lambda x,y: (twoThetaSumfmt + self.yformat + ' scanStep={}').format(x,(self.toScanValue(y)),self._stepName(y))
+        self.format_coord_twoThetaSum = lambda x,y: (twoThetaSumfmt + self.yformat + ' scanStep={}').format(y,(self.toScanValue(x)),self._stepName(x))
 
         self.format_coord_data = lambda x,y: (alphaSumfmt + twoThetaSumfmt).format(x,y)
         
@@ -333,8 +334,9 @@ class InteractiveViewer(object):
                 else:
                     if C != 0:
                         return
-                ## Plot corresponding scan step
-                self.plotSpectrum(index = int(np.round(self.event.ydata)))
+                ## Plot corresponding scan step: along y of the sum over z, along x of the sum over 2theta
+                step = self.event.xdata if event.inaxes is self.ax_thetaIntegrated else self.event.ydata
+                self.plotSpectrum(index = int(np.round(step)))
             elif event.inaxes == self.ax_singleStep:
                 position = event.xdata,event.ydata
                 outputFunction(event.inaxes.format_coord(*position))

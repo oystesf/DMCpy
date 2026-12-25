@@ -62,8 +62,8 @@ def test_predict_gives_the_satellites_the_lit_panel_sees(tmp_path):
 
 
 def test_predict_refuses_a_bisecting_scan_with_words(tmp_path):
-    df = made(tmp_path, **BI)
-    with pytest.raises(ValueError, match='zebra2026n000001.hdf.*bisecting'):
+    df = made(tmp_path, **dict(BI, phi=40.0, chi=20.0 + 0.5 * np.arange(12)))      # chi moving; a phi-scan at any chi is predicted
+    with pytest.raises(ValueError, match='zebra2026n000001.hdf.*bisecting.*chi moves'):
         Integration.visibleReflections([df], df.sample.UB)
 
 
@@ -412,3 +412,135 @@ def test_a3Steps_cuts_a_bisecting_ZEBRA_scan_with_its_chi_and_phi(tmp_path):
     assert len(new) == 7 and len(df) == 12 and np.array_equal(new.counts, df.counts[steps]) and np.array_equal(new.mask, df.mask[steps])
     assert np.array_equal(new.monitor, np.asarray(df.monitor)[steps]) and np.array_equal(new.A3, np.asarray(df.A3)[steps])
     assert all(np.allclose(new.q[i], df.q[s]) for i, s in enumerate(steps))
+
+
+def test_the_planner_from_the_files_refuses_a_search_too_large_whatever_the_wavelength(window, tmp_path, monkeypatch):
+    """Found on DMC, here on ZEBRA: with the orientation from the loaded files and a mistyped
+    wavelength the planner searched any number of indices with the window held; the mode with a typed cell stops at
+    MAX_INDICES and asks whether the wavelength is mistyped. A typed wavelength does now in both modes; with the file's
+    wavelength too (the guard in both modes, whatever the wavelength).
+    The search itself is replaced by one that only counts."""
+    gui = window.gui
+    load(window, wide(tmp_path))
+    window.sampleTab.fileUBButton.click()
+    tab, df, searched = window.plannerTab, window.ds[0], []
+
+    def counted(*args, **kwargs):
+        searched.append(kwargs.get('hklMax'))
+        return []
+    monkeypatch.setattr(dmccore, 'reachableReflections', counted)
+    tab.orientCombo.setCurrentIndex(0)
+    tab.wavelengthEdit.setText('0.01')
+    hklMax = dmccore.hklBounds(df.sample, dmccore.qRange(df.twoTheta, 2 * np.pi / 0.01)[1])
+    assert np.prod([2 * b + 1 for b in hklMax]) > gui.MAX_INDICES, hklMax
+    tab.compute()
+    assert searched == [], searched
+    assert len(window.complaints) == 1 and 'mistyped' in window.complaints[0], window.complaints
+    tab.wavelengthEdit.setText('')                      # the file's wavelength: limited as well
+    monkeypatch.setattr(dmccore, 'hklBounds', lambda sample, qMax: (100, 100, 100))
+    assert 201 ** 3 > gui.MAX_INDICES
+    tab.compute()
+    assert searched == [], searched
+    assert len(window.complaints) == 2 and 'mistyped' in window.complaints[1], window.complaints
+    monkeypatch.setattr(dmccore, 'hklBounds', lambda sample, qMax: (40, 40, 40))     # 81^3 < MAX_INDICES: searched
+    assert 81 ** 3 <= gui.MAX_INDICES
+    tab.compute()
+    assert searched == [(40, 40, 40)] and len(window.complaints) == 2, (searched, window.complaints)
+
+
+# --------------------------------------------------------------------------- #
+#  Dragging the A3 range on the plot of the Planner tab. The truth is the A3 each reflection of the planner's own list is reached at.
+# --------------------------------------------------------------------------- #
+
+def mouse(tab, kind, x, y, button=1):
+    from matplotlib.backend_bases import MouseEvent
+    canvas = tab.canvas.canvas
+    canvas.draw()           # as on the screen: the map's equal aspect is applied when it is drawn (draw_idle waits)
+    ax = tab.canvas.figure.axes[0]
+    px, py = ax.transData.transform((x, y))
+    canvas.callbacks.process(kind, MouseEvent(kind, canvas, px, py, button=button))
+
+
+def drag(tab, start, stop, steps=6):
+    mouse(tab, 'button_press_event', *start)
+    for t in np.linspace(0.0, 1.0, steps)[1:]:
+        mouse(tab, 'motion_notify_event', start[0] + t * (stop[0] - start[0]), start[1] + t * (stop[1] - start[1]))
+    mouse(tab, 'button_release_event', *stop)
+
+
+def apart(a, b):
+    return abs((a - b + 180.0) % 360.0 - 180.0)
+
+
+def planned(window, tmp_path, view):
+    load(window, wide(tmp_path))
+    window.sampleTab.fileUBButton.click()
+    tab = window.plannerTab
+    tab.viewCombo.setCurrentIndex(view)
+    tab.compute()
+    assert window.complaints == [] and len(tab.reflections) > 4
+    return tab
+
+
+def test_an_end_of_the_A3_range_and_the_whole_range_are_dragged_in_the_A3_view(window, tmp_path):
+    tab = planned(window, tmp_path, 1)
+    regions = len(window.regions)
+    tab.a3Start.setValue(tab.branch + 100.0)
+    tab.a3Stop.setValue(tab.branch + 160.0)
+    y = float(np.mean([r['q'] for r in tab.reflections]))
+    drag(tab, (tab.branch + 100.5, y), (tab.branch + 80.5, y))           # the start, 20 degrees down
+    assert abs(tab.a3Start.value() - (tab.branch + 80.0)) < 0.06 and abs(tab.a3Stop.value() - (tab.branch + 160.0)) < 1e-9
+    drag(tab, (tab.branch + 159.5, y), (tab.branch + 189.5, y))          # the stop, 30 up
+    assert abs(tab.a3Start.value() - (tab.branch + 80.0)) < 0.06 and abs(tab.a3Stop.value() - (tab.branch + 190.0)) < 0.06
+    drag(tab, (tab.branch + 130.0, y), (tab.branch + 115.0, y))          # inside: the whole range, its width kept
+    assert abs(tab.a3Start.value() - (tab.branch + 65.0)) < 0.11 and abs(tab.a3Stop.value() - (tab.branch + 175.0)) < 0.11
+    drag(tab, (tab.branch + 250.0, y), (tab.branch + 300.0, y))          # outside the range: nothing
+    assert abs(tab.a3Start.value() - (tab.branch + 65.0)) < 0.11 and abs(tab.a3Stop.value() - (tab.branch + 175.0)) < 0.11
+    assert len(window.regions) == regions and not tab.dragButton.isChecked() and window.complaints == []
+    measured = [r for r in tab.reflections if tab.a3Start.value() <= r['A3'] <= tab.a3Stop.value()]
+    assert ('%d)' % len(measured)) in ' '.join(t.get_text() for t in tab.canvas.figure.axes[0].get_legend().get_texts())
+
+
+def test_an_end_of_the_A3_range_dragged_on_the_map_goes_to_the_A3_of_the_reflection_it_is_dropped_on(window, tmp_path):
+    tab = planned(window, tmp_path, 0)
+    regions = len(window.regions)
+    inPlane = [r for r in tab.reflections if abs(r.get('Qz', 0.0)) <= tab.planeTol.value()]
+    one, two = sorted(inPlane, key=lambda r: r['A3'])[:2]
+    assert 1.0 < apart(one['A3'], two['A3']) < 170.0
+    tab.a3Start.setValue(one['A3'] - 90.0)
+    tab.a3Stop.setValue(one['A3'])
+    start = tab.a3Start.value()
+    drag(tab, (one['Qx'], one['Qy']), (two['Qx'], two['Qy']))
+    assert apart(tab.a3Stop.value(), two['A3']) < 0.06 and tab.a3Start.value() == start
+    assert len(window.regions) == regions and window.complaints == []
+
+
+def test_a_drag_with_pan_or_zoom_on_moves_no_range_and_the_armed_drag_still_sends_a_region(window, tmp_path):
+    tab = planned(window, tmp_path, 1)
+    tab.a3Start.setValue(tab.branch + 100.0)
+    tab.a3Stop.setValue(tab.branch + 160.0)
+    y = float(np.mean([r['q'] for r in tab.reflections]))
+    tab.canvas.toolbar.pan()
+    drag(tab, (tab.branch + 130.0, y), (tab.branch + 100.0, y))
+    tab.canvas.toolbar.pan()
+    assert (tab.a3Start.value(), tab.a3Stop.value()) == (tab.branch + 100.0, tab.branch + 160.0)
+    tab.viewCombo.setCurrentIndex(0)
+    inPlane = [r for r in tab.reflections if abs(r.get('Qz', 0.0)) <= tab.planeTol.value()]
+    one, two = sorted(inPlane, key=lambda r: r['A3'])[:2]
+    regions = len(window.regions)
+    tab.dragButton.setChecked(True)
+    drag(tab, (one['Qx'], one['Qy']), (two['Qx'], two['Qy']))
+    assert len(window.regions) == regions + 1 and not tab.dragButton.isChecked()
+
+
+def test_the_planners_left_panel_is_wider_and_its_report_starts_lower_by_default(window):
+    tab = window.plannerTab
+    window.resize(1600, 1000)
+    window.show()
+    try:
+        window.gui.QtWidgets.QApplication.processEvents()
+        side, plot = tab.planSplit.sizes()
+        controls, report = tab.sideSplit.sizes()
+        assert side / float(side + plot) > 0.42 and controls / float(controls + report) > 0.72, (side, plot, controls, report)
+    finally:
+        window.hide()

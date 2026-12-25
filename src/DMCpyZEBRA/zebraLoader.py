@@ -325,7 +325,13 @@ class ZebraScan(object):
         return self.frames
 
     def _index(self, f, key):
-        values = self._perFrame(self._finite(f, key, ((), (1,), (self._points,))))
+        """The hkl NICOS stored, one number. NaN in every point is a scan that was given no hkl (61 real files store it
+        so); the package does not use it, so that file loads, its hkl NaN."""
+        values = self._perFrame(self._numbers(f, key, ((), (1,), (self._points,))))
+        if len(values) and np.all(np.isnan(values)):
+            return float('nan')
+        if len(values) == 0 or not np.all(np.isfinite(values)):
+            raise self._fail('{} has values that are not numbers'.format(key))
         if np.any(values != values[0]):
             raise self._fail('{} changes during the scan'.format(key))
         return float(values[0])

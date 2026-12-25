@@ -2057,9 +2057,15 @@ class DataSet(object):
             raise ValueError('{}: there is no usable frame from {} to {}'.format(first.fileName,bkgStart,bkgEnd))
         meanBG = self[0].rawCounts[use].mean(axis=0)/self[0].monitor[use].mean(axis=0)
         for I,fg in enumerate(self):
-            newBG = meanBG.reshape(fg.countShape[1:])*fg.monitor[0]
-            scale = np.asarray(fg.monitor,dtype=float)/fg.monitor[0] # from the first step to the monitor of every step
-            variance = float(fg.monitor[0]/np.sum(self[0].monitor[use]))
+            monitor = np.asarray(fg.monitor,dtype=float)
+            usable = np.isfinite(monitor) & (monitor > 0)
+            # from the first step whose monitor can be used, not step 0; a step whose monitor cannot be used gets NaN,
+            # not inf: its frame is masked
+            level = monitor[np.flatnonzero(usable)[0]] if usable.any() else 1.0
+            newBG = meanBG.reshape(fg.countShape[1:])*level
+            with np.errstate(divide='ignore',invalid='ignore'):
+                scale = np.where(usable,monitor/level,np.nan) # from that step to the monitor of every step
+            variance = float(level/np.sum(self[0].monitor[use]))
             if saveToFile:
                 filePath = os.path.join(fg.folder,fg.fileName)
                 if saveToNewFile:
@@ -2659,6 +2665,10 @@ class DataSet(object):
                 newPoints = [np.dot(sample.UB,point) for point in points]
             else:
                 newPoints = points
+            spanned = np.asarray(newPoints, dtype=float)
+            d1, d2 = spanned[1] - spanned[0], spanned[2] - spanned[0]
+            if not np.linalg.norm(np.cross(d1, d2)) > 1e-9 * np.linalg.norm(d1) * np.linalg.norm(d2):
+                raise AttributeError('The three points lie on one line (or two of them are the same point), so they do not give a plane')
             
             totalRotMat,translation = _tools.calculateRotationMatrixAndOffset2(newPoints)
         else:

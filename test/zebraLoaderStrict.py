@@ -96,6 +96,26 @@ def test_hkl_does_not_change_at_all(key):
     refused(key, with_(key, v))
 
 
+@pytest.mark.parametrize('length', [1, 8])
+def test_a_stored_hkl_that_is_not_a_number_does_not_refuse_the_file(length):
+    """61 real ZEBRA files store h, k and l as NaN (the hkl NICOS was asked to drive to; the scan
+    had none), and the loader refused every one of them, although the package does not use that hkl. A file whose h, k
+    and l are NaN, as one value or one per point, loads as the same file with numbers there, its hkl NaN."""
+    plain = quiet(zebraFile())
+    s = quiet(zebraFile(**dict(((SAMPLE + a).replace('/', '__'), np.full(length, np.nan)) for a in 'hkl')))
+    assert np.isnan(s.hkl).all() and len(s.hkl) == 3
+    np.testing.assert_array_equal(s.counts(), plain.counts())
+    np.testing.assert_allclose(s.UB, plain.UB)
+    np.testing.assert_allclose(s.omega, plain.omega)
+
+
+@pytest.mark.parametrize('key', [SAMPLE + 'h', SAMPLE + 'k', SAMPLE + 'l'])
+def test_a_stored_hkl_that_is_a_number_in_some_points_and_not_in_others_is_refused(key):
+    v = np.full(8, 1.0)
+    v[3] = np.nan
+    refused(key, with_(key, v))
+
+
 @pytest.mark.parametrize('value', [np.array([1.178 + 0.5j]), np.array([b'1.178']), np.array(['1.178'.encode()], dtype='S6')])
 def test_text_and_complex_numbers_are_not_taken(value):
     refused(WAVELENGTH, with_(WAVELENGTH, value))

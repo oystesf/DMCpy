@@ -215,7 +215,7 @@ def test_a_file_of_another_instrument_is_refused(tmp_path):
 
 
 HKL = [(1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 0), (2, -1, 1), (1, -2, 2), (3, 0, 1), (0, 2, 1), (-1, 0, 0)]
-CELL = [7.4, 7.4, 4.2, 90.0, 90.0, 120.0]
+CELL = [7.0, 7.0, 4.0, 90.0, 90.0, 120.0]                  # made up
 
 
 def peaks():
@@ -226,17 +226,23 @@ def peaks():
 REFUSED = {
     'correctQ': lambda: UB.correctQ([1, 0, 0], 0.0, 3.0, dz=0.001),
     'friedelOffset': lambda: UB.friedelOffset(peaks(), k=3.0),
-    'refine height': lambda: UB.refine(CELL, peaks(), 3.0, fitHeight=True),
-    'refine zero': lambda: UB.refine(CELL, peaks(), 3.0, fitZero=True),
-    'refine height by place': lambda: UB.refine(CELL, peaks(), 3.0, True),
     'cone': lambda: Calibration.coneAngle(20.0, 0.1),
 }
 
 
 @pytest.mark.parametrize('name', sorted(REFUSED))
 def test_the_functions_of_an_upright_cylinder_are_refused(name):
-    with pytest.raises(ValueError, match='^a fit of the sample height or.*flat panel' if name.startswith('refine') else 'flat panel'):
+    with pytest.raises(ValueError, match='flat panel'):
         REFUSED[name]()
+
+
+def test_refine_on_the_flat_panel_refuses_a_height_in_its_result_and_its_zeros_need_the_geometry_of_the_panel():
+    """Refine UB fits the gamma and nu zeros and the distance of the panel; a sample height,
+    which moves the reflections as the nu zero does, stays refused, now in the result and not as an error."""
+    for fit in (UB.refine(CELL, peaks(), 3.0, fitHeight=True), UB.refine(CELL, peaks(), 3.0, True)):
+        assert fit['refused'] == UB.HEIGHT_ON_PANEL and fit['height'] is None
+    with pytest.raises(ValueError, match='panels=UB.panelGeometries'):
+        UB.refine(CELL, peaks(), 3.0, fitZero=True)
 
 
 ON_A_FILE = {
@@ -275,8 +281,9 @@ INTEGRATION = {
 def test_the_integration_runs_on_a_normal_beam_file_and_refuses_a_bisecting_one(tmp_path, name):
     # the integration on the flat panel; a bisecting scan turns about another axis than A3
     quiet(INTEGRATION[name], DataSet.DataSet([made(tmp_path, **arm())]))
-    bisecting = dict(arm(), omega=12.0, phi=10.0 + 0.5 * np.arange(8), chi=20.0)
-    with pytest.raises(ValueError, match='bisecting'):
+    # a chi-scan (a phi-scan at any chi is integrated, test/zebraBisecting.py)
+    bisecting = dict(arm(), omega=12.0, phi=10.0, chi=20.0 + 0.5 * np.arange(8))
+    with pytest.raises(ValueError, match='bisecting.*chi moves'):
         quiet(INTEGRATION[name], DataSet.DataSet([made(tmp_path, 'zebra2026n000002.hdf', mode='bi', **bisecting)]))
 
 
@@ -455,3 +462,38 @@ def window(monkeypatch):
     win.filesTab.shutdown()
     win.close()
 
+
+def test_a_UB_that_cannot_be_applied_leaves_the_files_as_they_were(tmp_path):
+    """Found on DMC, here on ZEBRA: applyToDataSet set the panel, the cell and the UB of
+    each file in turn and raised where it could not go on, so that a singular UB, or the panel of the first of two
+    files, stayed on the data; a mirror UB was put on. It now checks the UB (nine finite numbers, determinant above 0),
+    the cell (lengths above 0, angles that make a cell: 1 - cos^2 a - cos^2 b - cos^2 c + 2 cos a cos b cos c > 0), the
+    projection vectors and the panel of every file first, and sets nothing when one of them fails."""
+    ds = DataSet.DataSet([made(tmp_path, **arm()), made(tmp_path, 'zebra2026n000002.hdf', **arm(distance=400.0))])
+
+    def state():
+        return [(np.array(df.sample.UB, dtype=float), np.array(df.sample.unitCell, dtype=float), np.array(df.pixelPosition),
+                 repr(df.panelGeometry), float(df.radius)) for df in ds]
+
+    def same(one, other):
+        return all(all(np.array_equal(a, b) for a, b in zip(x, y)) for x, y in zip(one, other))
+    good = UB.bMatrix(CELL)
+    assert UB.orientationProblem(good, CELL) is None
+    assert 'determinant' in UB.orientationProblem(-good) and 'nine finite' in UB.orientationProblem(np.full((3, 3), np.inf))
+    assert 'do not make a cell' in UB.orientationProblem(good, [5.0, 5.0, 5.0, 60.0, 60.0, 150.0])   # 1 - 1.25 - 0.43 < 0
+    assert UB.orientationProblem(good, [5.0, 5.0, 5.0, 60.0, 60.0, 100.0]) is None                   # 1 - 0.53 - 0.087 > 0
+    before = state()
+    for result, p, words in (({'ub': np.zeros((3, 3)), 'cell': CELL}, None, 'determinant'),
+                             ({'ub': -good, 'cell': CELL}, None, 'determinant'),
+                             ({'ub': np.full((3, 3), np.nan), 'cell': CELL}, None, 'nine finite'),
+                             ({'ub': good, 'cell': CELL[:5] + [200.0]}, None, 'cell'),
+                             ({'ub': good, 'cell': CELL}, ([1, 0, 0], [2, 0, 0]), 'parallel'),
+                             # the first file's panel can take 450 mm less, the second's (400 mm) cannot
+                             ({'ub': good, 'cell': CELL, 'panel': True, 'distance': -0.45}, None, 'not above 0')):
+        with pytest.raises(ValueError, match=words):
+            quiet(UB.applyToDataSet, ds, result, *(p or ()))
+        assert same(state(), before), words
+    # a panel that both files can take is put on, with the UB, as before
+    quiet(UB.applyToDataSet, ds, {'ub': good, 'cell': CELL, 'panel': True, 'zero': 0.1, 'nuZero': -0.2, 'distance': -0.01})
+    assert all(np.allclose(df.sample.UB, good) for df in ds)
+    assert [round(float(df.radius), 6) for df in ds] == [0.508, 0.37]

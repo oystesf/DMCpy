@@ -1144,14 +1144,14 @@ def test_reloading_a_different_sample_invalidates_derived_state():
         assert before is not None and len(win.plannerTab.reflections) > 0, 'the planner has state to lose'
         oldKi = win.plannerTab.df.Ki
 
-        # 8540 is CeBr3 at 2.4643 AA, against CsCuCl3 at 4.5153 AA
+        # 8540, a tutorial file at 2.4643 AA, against CsCuCl3 at 4.5153 AA
         win.filesTab.firstSpin.setValue(8540)
         win.filesTab.lastSpin.setValue(8540)
         pump()
         rows = win.filesTab.selected()
         if len(rows) != 1:
             return skip('numor 8540 not in this folder')
-        win.sampleTab.setUnitCell([7.9, 7.9, 4.5, 90.0, 90.0, 120.0])
+        win.sampleTab.setUnitCell([6.0, 6.0, 5.0, 90.0, 90.0, 120.0])       # made up
         win.filesTab.table.selectAll()
         pump()
         quiet(win.filesTab.loadSelected)

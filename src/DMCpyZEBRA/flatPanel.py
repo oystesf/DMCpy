@@ -49,6 +49,78 @@ def calibrated(scan, calibration=None):
                   for k, key in zip(used, KEYS)}
 
 
+def calibrationOf(df):
+    """The calibration a loaded file's panel was made with (keys of KEYS): what its panelGeometry says a calibration set,
+    and the change of the distance whenever it is not the default."""
+    g = df.panelGeometry
+    calibration = {}
+    if g['distance'][2] == 'calibration':
+        calibration['distanceChange'] = round(float(g['distance'][0]) - float(g['distance'][1]), 9)
+    for key, name in (('gamma0', 'gamma'), ('nu0', 'nu')):
+        if g[name][2] == 'calibration':
+            calibration[key] = round(float(g[name][0]) - float(g[name][1]), 9)
+    if g['centre'][2] == 'calibration':
+        calibration['centre'] = tuple(float(v) for v in g['centre'][0])
+    return calibration
+
+
+def _fileValues(df):
+    """The panel of a loaded file as its file gives it, for `calibrated`."""
+    import types
+    file = {name: value[1] for name, value in df.panelGeometry.items()}
+    return types.SimpleNamespace(distance=file['distance'], gamma=file['gamma'], nu=file['nu'], pixelOffset=file['centre'])
+
+
+def readCalibration(given, dfs=()):
+    """A calibration as a file holds it (JSON: the centre a list), as CALIBRATION holds one; ValueError or TypeError if it
+    is none, or if recalibrate could not put it on the panels of these loaded files."""
+    calibration = {k: tuple(float(v) for v in value) if k == 'centre' else float(value)
+                   for k, value in dict(given).items() if value is not None}
+    if len(calibration.get('centre', (0, 0))) != 2:
+        raise ValueError('the centre is two numbers, column and row')
+    for df in dfs:
+        calibrated(_fileValues(df), calibration)
+    return calibration
+
+
+def sameCalibration(first, second, tolerance=1e-6):
+    """Whether two calibrations make the same panels: an unset change of the distance is DISTANCE_CHANGE, unset zeros are 0,
+    an unset centre is the file's."""
+    def values(calibration):
+        given = {k: v for k, v in calibration.items() if v is not None}
+        return ([float(given.get('distanceChange', DISTANCE_CHANGE)), float(given.get('gamma0', 0.0)), float(given.get('nu0', 0.0))],
+                None if 'centre' not in given else [float(v) for v in given['centre']])
+    (a, centreA), (b, centreB) = values(first), values(second)
+    if (centreA is None) != (centreB is None):
+        return False
+    return np.allclose(a + (centreA or []), b + (centreB or []), rtol=0.0, atol=tolerance)
+
+
+def describe(calibration):
+    """A calibration in words: the change of the distance (the default when it sets none), and the zeros and centre it sets."""
+    given = {k: v for k, v in calibration.items() if v is not None}
+    parts = ['distance change %g mm%s' % (float(given.get('distanceChange', DISTANCE_CHANGE)),
+                                          '' if 'distanceChange' in given else ' (the default)')]
+    for key, name in (('gamma0', 'gamma zero'), ('nu0', 'nu zero')):
+        if key in given:
+            parts.append('%s %+g deg' % (name, float(given[key])))
+    if 'centre' in given:
+        parts.append('centre column %g, row %g' % tuple(float(v) for v in given['centre']))
+    return ', '.join(parts)
+
+
+def recalibrate(df, calibration):
+    """A loaded file's panel with another calibration, in place: the geometry loadDataFile gives it from the file's
+    values (`calibrated`), its pixels and Q made again (the mask kept), and its status."""
+    used, df.panelGeometry = calibrated(_fileValues(df), calibration)
+    # DataFile refuses these after loading because set alone they would change nothing in Q; here Q is made again
+    object.__setattr__(df, 'radius', used['distance'] / 1000.0)
+    object.__setattr__(df, 'nu', used['nu'])
+    object.__setattr__(df, 'pixelOffset', used['centre'])
+    df.twoThetaPosition = used['gamma']          # its setter makes the pixels and Q again, and keeps the mask
+    df.status = status(note([df.panelGeometry]))
+
+
 def note(geometries):
     """The words for the status line on the distance of these panelGeometry of DataFiles (the file's changed by the same number of
     mm, file by file: both numbers) and on gamma0, nu0 and centre where a calibration sets them; '' for none."""

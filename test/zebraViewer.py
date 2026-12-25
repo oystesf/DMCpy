@@ -392,3 +392,138 @@ def test_a_turned_UB_of_the_cell_is_fine():
     from scipy.spatial.transform import Rotation
     assert zebraUB.problem(Rotation.from_rotvec([0.3, 1.0, -2.0]).as_matrix() @ UB0, CELL0) == ''
 
+
+def test_a_mirrored_UB_of_the_cell_is_refused_and_the_turned_one_is_not():
+    """UB^T UB, and with it the comparison with the cell, is the same for the mirror image."""
+    from scipy.spatial.transform import Rotation
+    turned = Rotation.from_rotvec([0.3, 1.0, -2.0]).as_matrix() @ UB0
+    assert zebraUB.problem(turned, CELL0) == '' and np.linalg.det(turned) > 0
+    for mirrored in (np.diag([1.0, 1.0, -1.0]) @ turned, -turned, turned @ np.diag([1.0, -1.0, 1.0])):
+        np.testing.assert_allclose(mirrored.T @ mirrored, turned.T @ turned, atol=1e-12)
+        assert zebraUB.problem(mirrored, CELL0) == 'the UB is left-handed (det < 0)'
+        assert zebraUB.problem(mirrored, CELL0, placeholder=False) == 'the UB is left-handed (det < 0)'
+    assert 'does not belong to the cell' in zebraUB.problem(-turned, [c * 1.2 for c in CELL0[:3]] + CELL0[3:])
+
+
+def test_add_to_ub_peaks_refuses_fractional_indices(window, tmp_path):
+    """Ported from DMC, on ZEBRA: "Add to UB peaks" rounded typed indices to integers, so "1/3 1/3 0"
+    went into the table as (0 0 0) and into Refine UB as a lattice reflection. It is refused, with a message."""
+    quiet(window._dataLoaded, DataSet.DataSet([made(tmp_path)]))
+    viewer, ub = window.viewerTab, window.ubTab
+    count = len(ub.peaks)
+    viewer.qEdit.setText('0.5 0.5 0.0')
+    viewer.alignHKLEdit.setText('1/3 1/3 0')
+    viewer.addToPeaks()
+    assert len(ub.peaks) == count, ub.peaks[count:]
+    assert len(window.complaints) == 1 and 'whole numbers' in window.complaints[0], window.complaints
+    viewer.alignHKLEdit.setText('1 1 0')                  # whole indices go in as before
+    viewer.addToPeaks()
+    assert len(ub.peaks) == count + 1 and ub.peaks[-1]['hkl'] == [1, 1, 0] and len(window.complaints) == 1
+
+
+def test_the_distance_along_a_cut_has_its_unit(window):
+    """Ported from DMC, on ZEBRA: the distance axis of a 1D cut had no unit, and in r.l.u. it is
+    the length of the index difference, not 1/AA."""
+    tab = window.cut1DTab
+    pos = np.array([[0.0, 0.3, 0.6], [0.0, 0.4, 0.8], [0.0, 0.0, 0.0]])
+    tab.xAxis.blockSignals(True)
+    tab.xAxis.setCurrentIndex(3)
+    tab.result = (pos, np.ones(3), np.ones(3))
+    for names, unit in ((tab.AXES_Q, '(1/AA)'), (tab.AXES_HKL, '(rlu, length in H K L)')):
+        tab.resultNames = names
+        x, name = tab._xData()
+        assert name == 'distance along cut ' + unit and np.allclose(x, [0.0, 0.5, 1.0]), name
+
+
+def test_cutQPlane_refuses_three_points_on_one_line(tmp_path):
+    """Found on DMC, here on ZEBRA: three points on one line gave the cut of an arbitrary plane
+    through them, and two equal points an AttributeError about the distance of the plane. Both are refused, saying why."""
+    ds = DataSet.DataSet([made(tmp_path)])
+    for points in ([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+                   [[0.5, 0.5, 0.0], [0.5, 0.5, 0.0], [0.0, 1.0, 0.0]]):
+        with pytest.raises(AttributeError, match='one line'):
+            quiet(ds.cutQPlane, points=np.array(points), width=0.2, dQx=0.03, dQy=0.03, steps=60, rlu=False)
+
+
+def test_a_2d_cut_through_three_points_on_one_line_is_refused(window, tmp_path, monkeypatch):
+    """Found on DMC, here on ZEBRA: P1 0 0 0, P2 1 0 0, P3 2 0 0 gave the map of an arbitrary
+    plane without a word, and two equal points a raw AttributeError in the crash box. Both are refused with a message,
+    before anything is cut (the cut is replaced here by one that only counts)."""
+    quiet(window._dataLoaded, DataSet.DataSet([made(tmp_path)]))
+    tab, cuts = window.cut2DTab, []
+
+    def counted(self, *args, **kwargs):
+        cuts.append(kwargs.get('points'))
+        raise RuntimeError('no cut in this test')
+    monkeypatch.setattr(DataSet.DataSet, 'cutQPlane', counted)
+    tab.rluBox.setChecked(False)
+    tab.seriesBox.setChecked(False)
+    for p1, p2, p3 in (('0 0 0', '1 0 0', '2 0 0'), ('0.5 0.5 0', '0.5 0.5 0', '0 1 0'), ('0 0 0', '1 1 0', '0 0 0')):
+        before = len(window.complaints)
+        tab.p1Edit.setText(p1)
+        tab.p2Edit.setText(p2)
+        tab.p3Edit.setText(p3)
+        quiet(tab.cut)
+        assert cuts == [], (p1, p2, p3, cuts)
+        assert len(window.complaints) == before + 1 and 'one line' in window.complaints[-1], window.complaints[before:]
+    tab.p3Edit.setText('0 1 0')                         # three points that give a plane are cut, as before
+    quiet(tab.cut)
+    assert len(cuts) == 1 and window.complaints[-1].startswith('2D cut'), window.complaints[-1:]
+
+
+def test_a_cut_that_fails_or_is_not_made_keeps_the_settings_of_what_is_shown(window, tmp_path, monkeypatch):
+    """Found on DMC, here on ZEBRA: a failed 2D or 1D cut kept the old map but took the new
+    settings, so Export wrote the old data with the provenance of the failed cut; the same when no cut was made (whole
+    series ticked, no series made). Result, settings and rlu change together, or not at all. The cut that fails is made
+    up."""
+    quiet(window._dataLoaded, DataSet.DataSet([made(tmp_path)]))
+    two, one = window.cut2DTab, window.cut1DTab
+
+    def broken(self, *args, **kwargs):
+        raise RuntimeError('a cut that fails (made up for this test)')
+    monkeypatch.setattr(DataSet.DataSet, 'cutQPlane', broken)
+    monkeypatch.setattr(DataSet.DataSet, 'cut1D', broken)
+    window.series = None
+    one.fromTo.setChecked(True)
+    for edit, text in ((two.p1Edit, '0 0 0'), (two.p2Edit, '1 0 0'), (two.p3Edit, '0 1 0'),
+                       (one.p1Edit, '0 0 0'), (one.p2Edit, '1 0 0')):
+        edit.setText(text)
+    for tab, what in ((two, '2D cut'), (one, '1D cut')):
+        tab.rluBox.setChecked(False)
+        shown = ('the map shown', {'made': 'the cut shown'}, 'rlu of the cut shown', None)
+        tab.result, tab.settings, tab.resultRlu, tab.seriesResult = shown
+        for series, why in ((False, what), (True, None)):
+            tab.seriesBox.setChecked(series)
+            count = len(window.complaints)
+            quiet(tab.cut)
+            assert len(window.complaints) == count + 1, window.complaints[count:]
+            if why:
+                assert window.complaints[-1].startswith(why), window.complaints[-1]
+            else:
+                assert 'series' in window.complaints[-1], window.complaints[-1]
+            kept = (tab.result, tab.settings, tab.resultRlu, tab.seriesResult)
+            assert all(a is b for a, b in zip(kept, shown)), (what, series, kept)
+        tab.seriesBox.setChecked(False)
+
+
+def test_a_subtraction_with_no_pair_keeps_the_series(window, tmp_path):
+    """Found on DMC, here on ZEBRA: two scans with other A3 steps (12 from 10 deg by 0.5, 10
+    from 20 deg by 0.4) as a series along the file number, the second as the reference: no file has a file of the
+    reference to be subtracted. The series was replaced by an empty one, and the whole-series cuts then raised. The
+    series is kept, and the message says that nothing was subtracted and names the file left out."""
+    from DMCpyZEBRA.gui import dmc_gui as gui
+    one = made(tmp_path, 'zebra2026n000001.hdf', n=12, omega=10.0 + 0.5 * np.arange(12))
+    two = made(tmp_path, 'zebra2026n000002.hdf', n=10, omega=20.0 + 0.4 * np.arange(10))
+    quiet(window._dataLoaded, DataSet.DataSet([one, two]))
+    assert gui.seriesPairs(window.ds, [0], [1]) == ([], [(0, 'no file of the reference with the same A3 steps')])
+    dialog = window.filesTab.seriesDialog()
+    dialog.alongN.setChecked(True)
+    dialog.accept()
+    series = window.series
+    assert series is not None and series.get('sets') is None and len(series['groups']) == 2, series
+    count = len(window.complaints)
+    quiet(window.filesTab.subtractDialog().accept)
+    assert window.series is series and window.series.get('sets') is None, window.series
+    assert len(window.complaints) == count + 1 and 'Nothing was subtracted' in window.complaints[-1], window.complaints[count:]
+    assert 'zebra2026n000001.hdf' in window.complaints[-1]
+    assert [len(sub) for _name, _value, sub in gui.seriesSets(window, window)] == [1, 1]

@@ -671,7 +671,7 @@ def defaultTwoTheta():
 
 
 def reachableReflections(sample, Ki, qMin, qMax, radius=0.8, hklMax=(4, 4, 8),
-                         a3Branch=0.0, zMax=0.1024):
+                         a3Branch=0.0, zMax=0.1024, height=0.0):
     """Every HKL whose |Q| is on the reachable shell, with the A3 that reaches it.
 
     Returns a list of dicts with H, K, L, q, Qx, Qy, Qz, A3, A4, Z.  A3 is
@@ -684,11 +684,24 @@ def reachableReflections(sample, Ki, qMin, qMax, radius=0.8, hklMax=(4, 4, 8),
 
     A reflection further out of the plane than the detector is high is left
     out: the scattered beam leaves at sin(nu) = Qz / Ki, and the detector
-    reaches tan(nu) = zMax / radius.
+    reaches from tan(nu) = (-zMax - height) / radius to (zMax - height) / radius
+    as seen from a sample at `height` (m, DataFile.sampleOffsetZ).
+
+    qMin and qMax are those of `qRange`: the |Q| at the two ends of the
+    detector's 2theta range in the scattering plane. A reflection is kept when
+    its in-plane angle A4 is within that range -- the detector is a range of
+    in-plane angles at every height, and cos(2theta) = cos(A4) cos(nu), so out
+    of the plane |Q| alone lets through reflections just beyond either end.
+
+    (ZEBRA) On the flat panel the reach is that of `_layerOnPanel`, which sees
+    the panel from the height of the file itself; `height` is not used there.
     """
     if not flatPanel.CYLINDER:
         return _layerOnPanel(sample, float(Ki), qMin, qMax, hklMax, a3Branch)
     hMax, kMax, lMax = hklMax
+    a4Min, a4Max = [float(np.rad2deg(2.0 * np.arcsin(min(q / (2.0 * Ki), 1.0)))) for q in (qMin, qMax)]
+    top = Ki * (zMax - height) / np.hypot(radius, zMax - height)
+    bottom = -Ki * (zMax + height) / np.hypot(radius, zMax + height)
     out = []
     for H in range(-hMax, hMax + 1):
         for K in range(-kMax, kMax + 1):
@@ -698,14 +711,12 @@ def reachableReflections(sample, Ki, qMin, qMax, radius=0.8, hklMax=(4, 4, 8),
                 qx, qy, qz = [float(v) for v in
                               np.ravel(sample.calculateHKLToQxQyQz(H, K, L))[:3]]
                 q = float(np.sqrt(qx * qx + qy * qy + qz * qz))
-                if q < qMin or q > qMax:
-                    continue
-                if abs(qz) > Ki * zMax / np.hypot(radius, zMax):
+                if q > 2.0 * Ki or qz > top or qz < bottom:
                     continue
                 A3, A4, Z = TasUBlibDEG.converterToA3A4Z(
                     qx, qy, qz, Ki, Ki, A4Sign=-1, radius=radius)
                 A3, A4, Z = float(A3), float(A4), float(Z)
-                if not np.isfinite(A4):
+                if not np.isfinite(A4) or not a4Min - 1e-7 <= abs(A4) <= a4Max + 1e-7:
                     continue
                 out.append({'H': H, 'K': K, 'L': L, 'q': q,
                             'Qx': qx, 'Qy': qy, 'Qz': qz,
