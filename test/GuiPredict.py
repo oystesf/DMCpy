@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """Predict from the UB and measure the positions (UB tab), driven without a display.
 
 Made-up volumes with peaks at a known UB (noise, some peaks absent, satellites at

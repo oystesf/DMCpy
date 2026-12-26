@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """The UB and Integrate tabs of zebragui, driven without a display.
 
 What the tabs show is compared with direct calls of DMCpy.UB and
@@ -314,7 +315,9 @@ def test_what_went_wrong_in_the_first_use_of_the_gui():
         each.projectionVectors = None
     # the tabs in the order of the work, and the viewer in Q with the predicted peaks off until ticked
     names = [win.tabs.tabText(i) for i in range(win.tabs.count())]
-    assert names[:4] == ['Files', 'Sample', '3D viewer', 'UB'], names
+    assert names[:3] == ['Files', 'Sample', '2D detector'], names
+    names = [win.detector2DTabs.tabText(i) for i in range(win.detector2DTabs.count())]
+    assert names[:2] == ['3D viewer', 'UB'], names
     assert not win.viewerTab.rlu() and not win.viewerTab.predictedBox.isChecked() and win.viewerTab.labelPeaksBox.isChecked()
 
     # without a UB the planner works from the cell and the plane of the Sample tab

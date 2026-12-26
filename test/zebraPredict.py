@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """What DMC's UB tab, Sample tab and planner get from beneath for a ZEBRA scan: against brute force and the window."""
 import copy
 

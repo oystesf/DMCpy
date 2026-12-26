@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """Planner defaults from the Sample tab, the wavelength hint, powder rings, and the 3D viewer's red cross.
 
 Offscreen, as test/GuiProjection.py (its helpers are used).  Typing is done with

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The workers of the Files tab (Scan, Load): each signal reaches its slot with the worker that sent it, never through
 sender() (a worker may be gone when what it sent arrives, and sender() then points at freed memory: a crash seen once in
 the tests), and Qt deletes a worker only when its thread has finished, never Python inside one of the worker's own slots.

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Whether the UB that a ZEBRA file carries can be used for hkl."""
 import numpy as np
 

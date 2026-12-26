@@ -7,21 +7,24 @@
 
 The reduction is DMCpy's and the catalogue and planner live in `dmccore` next
 to this file, so anything done here can be reproduced from a script and vice
-versa.  Tabs, left to right, follow the order of the work:
+versa.  Four tabs, left to right; the two of the detectors hold the tabs of
+their work, in its order:
 
     Files        scan a beamtime folder, filter by wavelength, temperature,
                  field and A3 step, and load a selection
     Sample       unit cell, sample height, and the UB from two reflections
-    UB           find peaks, index them, refine the UB from all of them
-    Integrate    integrated intensities from the UB, and their export
-    Planner      which reflections the wavelength can reach, at what A3, and
-                 what the loaded scans already cover
-    Detector     the detector at one A3 step, or summed
-    Interactive  DMCpy's InteractiveViewer of one file
-    3D viewer    DMCpy's Viewer3D on the loaded data, with the peaks overlaid
-    2D cut       a plane through the volume
-    1D cut       a line through the volume
-    Measurement  A3 regions, temperatures and fields into a script and a log
+    2D detector
+      3D viewer    DMCpy's Viewer3D on the loaded data, with the peaks overlaid
+      UB           find peaks, index them, refine the UB from all of them
+      Integrate    integrated intensities from the UB, and their export
+      Planner      which reflections the wavelength can reach, at what A3, and
+                   what the loaded scans already cover
+      Detector     the detector at one A3 step, or summed
+      Interactive  DMCpy's InteractiveViewer of one file
+      2D cut       a plane through the volume
+      1D cut       a line through the volume
+      Measurement  A3 regions, temperatures and fields into a script and a log
+    Point detector  scans of the single detector (.ccl files), gui/pointTab.py
 
 Needs PyQt5 (or PySide2), matplotlib, numpy and DMCpy.
 """
@@ -3210,7 +3213,7 @@ class UBTab(QtWidgets.QWidget):
         viewerTab.foundBox.setChecked(True)
         viewerTab.peaksChanged()
         viewerTab.showPeak(peak)
-        self.main.tabs.setCurrentWidget(viewerTab)
+        self.main.showTab(viewerTab)
 
     def _readPeakTable(self):
         """Carry the 'use' ticks back onto the peaks."""
@@ -5651,7 +5654,7 @@ reference gives a window; the report, the status line and the rocking curve say 
         viewerTab.foundBox.setChecked(True)
         viewerTab.peaksChanged()
         viewerTab.showPeak({'hkl': result['hkl'], 'q': result['q']})
-        self.main.tabs.setCurrentWidget(viewerTab)
+        self.main.showTab(viewerTab)
 
     def export(self):
         if not self.rows:
@@ -9881,19 +9884,29 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cut2DTab = Cut2DTab(self)
         self.cut1DTab = Cut1DTab(self)
         self.measurementTab = MeasurementTab(self)
+        from DMCpyZEBRA.gui import pointTab                 # scans of the single detector (.ccl), its own module
+        self.pointTab = pointTab.PointTab(self)
         # in the order of the work: look at the data, pick two reflections,
         # then refine
         self.allTabs = [self.filesTab, self.sampleTab, self.viewerTab, self.ubTab, self.integrateTab,
                         self.plannerTab, self.detectorTab, self.interactiveTab,
-                        self.cut2DTab, self.cut1DTab,
+                        self.cut2DTab, self.cut1DTab, self.pointTab,
                         self.measurementTab]
+        # Files and Sample on top, then one tab for each detector with the tabs of its work below
+        self.detector2DTabs = QtWidgets.QTabWidget()
         for w, name in zip(self.allTabs, ['Files', 'Sample', '3D viewer', 'UB', 'Integrate', 'Planner',
                                           'Detector', 'Interactive',
-                                          '2D cut', '1D cut',
+                                          '2D cut', '1D cut', 'Point detector',
                                           'Measurement']):
             if w is self.measurementTab and not SHOW_MEASUREMENT:
                 continue
-            self.tabs.addTab(w, name)
+            if w in (self.filesTab, self.sampleTab):
+                self.tabs.addTab(w, name)
+            elif w is self.pointTab:
+                self.tabs.addTab(self.detector2DTabs, '2D detector')
+                self.tabs.addTab(w, name)
+            else:
+                self.detector2DTabs.addTab(w, name)
         for button in (self.plannerTab.addRegionButton, self.plannerTab.dragButton):
             button.setVisible(SHOW_MEASUREMENT)
         self.setCentralWidget(self.tabs)
@@ -9902,6 +9915,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setStatusBar(self.status)
         self.statusLabel = ElidedLabel(flatPanel.STATUS)
         self.status.addPermanentWidget(self.statusLabel)
+        # what the area detector's numbers are not: not said on the tab of the single detector
+        self.tabs.currentChanged.connect(lambda i: self.statusLabel.setVisible(self.tabs.widget(i) is not self.pointTab))
         for w in self.allTabs:
             w.statusMessage.connect(self._status)
         self.filesTab.dataLoaded.connect(self._dataLoaded)
@@ -9978,6 +9993,13 @@ class MainWindow(QtWidgets.QMainWindow):
             'DMCpy      : %s\nnumba      : %s'
             % (__doc__.strip().splitlines()[0], QT_BINDING, np.__version__,
                matplotlib.__version__, os.path.dirname(DMCpy.__file__), numba))
+
+    def showTab(self, widget):
+        """Bring the tab `widget` forward, with the tab of its detector if it is one of those."""
+        if self.detector2DTabs.indexOf(widget) >= 0:
+            self.detector2DTabs.setCurrentWidget(widget)
+            widget = self.detector2DTabs
+        self.tabs.setCurrentWidget(widget)
 
     def _status(self, text):
         self.status.showMessage(text, 15000)
@@ -10131,6 +10153,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 'regions': [dict(r) for r in self.regions],
                 'panelCalibration': dict(flatPanel.CALIBRATION),
                 'ubPredict': self.ubTab.predictSettings(),
+                'point': self.pointTab.settings(),
                 'ubRefine': self.ubTab.refineChoices(),
                 'fonts': dict(FONTS),
                 'measurement': {
@@ -10204,6 +10227,7 @@ class MainWindow(QtWidgets.QMainWindow):
         p.orientCombo.setCurrentIndex(min(max(int(d.get('mode', 0)), 0), p.orientCombo.count() - 1))
         self.regions[:] = [dict(r) for r in blob.get('regions', [])]
         self.ubTab.setPredictSettings(blob.get('ubPredict', {}))
+        self.pointTab.applySettings(blob.get('point', {}))
         self.ubTab.setRefineChoices(blob.get('ubRefine', {}))
         self.windowFont.setValue(int(blob.get('fonts', {}).get('window', 0)))
         self.figureFont.setValue(int(blob.get('fonts', {}).get('figure', 0)))

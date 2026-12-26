@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 import sys,os
 sys.path.append('.')
 import pickle,numpy as np

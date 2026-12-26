@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """Orientation of a crystal from one reflection, and the angles of a reflection out of the plane."""
 import types
 import numpy as np

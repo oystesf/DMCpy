@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """The window of zebragui and every tab of it, built and driven end to end
 without a display.
 
@@ -258,23 +259,93 @@ def test_vectors_are_parsed():
         assert rejected, 'reject %r: was accepted' % bad
 
 
+def tabNames(tabs):
+    return [tabs.tabText(i) for i in range(tabs.count())]
+
+
+def onTop(win, widget):
+    """Whether every tab bar between the window and `widget` has the tab that holds it chosen."""
+    QtWidgets = gui().QtWidgets
+    child, parent = widget, widget.parentWidget()
+    while parent is not None and child is not win.tabs:
+        if isinstance(parent, QtWidgets.QStackedWidget) and isinstance(parent.parentWidget(), QtWidgets.QTabWidget):
+            if parent.parentWidget().currentWidget() is not child:
+                return False
+        child, parent = parent, parent.parentWidget()
+    return child is win.tabs
+
+
 @guiTest
-def test_window_builds_with_its_ten_tabs():
+def test_window_builds_with_four_tabs_and_the_tabs_of_each_detector_below():
     win = emptyWindow()
     assert win is not None, 'window built'
+    assert tabNames(win.tabs) == ['Files', 'Sample', '2D detector', 'Point detector'], tabNames(win.tabs)
+    assert win.tabs.widget(0) is win.filesTab and win.tabs.widget(1) is win.sampleTab
+    assert win.tabs.widget(2) is win.detector2DTabs and win.tabs.widget(3) is win.pointTab
     # the Measurement tab is built but not shown: it is not ready (SHOW_MEASUREMENT)
-    assert win.tabs.count() == 10, 'got %d' % win.tabs.count()
+    assert tabNames(win.detector2DTabs) == ['3D viewer', 'UB', 'Integrate', 'Planner', 'Detector', 'Interactive',
+                                            '2D cut', '1D cut'], tabNames(win.detector2DTabs)
+    assert [win.detector2DTabs.widget(i) for i in range(8)] == [
+        win.viewerTab, win.ubTab, win.integrateTab, win.plannerTab, win.detectorTab, win.interactiveTab,
+        win.cut2DTab, win.cut1DTab]
+    assert tabNames(win.pointTab.pages)[0] == 'Integrate'
     assert win.plannerTab.addRegionButton.isHidden() and win.plannerTab.dragButton.isHidden(), \
         'the planner does not offer to send regions to a tab that is hidden'
-    names = [win.tabs.tabText(i) for i in range(win.tabs.count())]
-    assert names == ['Files', 'Sample', '3D viewer', 'UB', 'Integrate', 'Planner', 'Detector', 'Interactive',
-                     '2D cut', '1D cut'], str(names)
-    shown = win.tabs.currentIndex()
+    shown, inner = win.tabs.currentIndex(), win.detector2DTabs.currentIndex()
     try:
         for i in range(win.tabs.count()):
             win.tabs.setCurrentIndex(i)
             pump(20)
+            # the status of the area detector is not said on the tab of the single detector
+            assert win.statusLabel.isHidden() == (win.tabs.widget(i) is win.pointTab), tabNames(win.tabs)[i]
+        for i in range(win.detector2DTabs.count()):
+            win.detector2DTabs.setCurrentIndex(i)
+            pump(20)
     finally:
+        win.tabs.setCurrentIndex(shown)
+        win.detector2DTabs.setCurrentIndex(inner)
+
+
+@guiTest
+def test_show_tab_brings_a_tab_forward_through_both_levels():
+    win = emptyWindow()
+    shown, inner = win.tabs.currentIndex(), win.detector2DTabs.currentIndex()
+    try:
+        win.tabs.setCurrentWidget(win.pointTab)
+        for widget in (win.cut2DTab, win.viewerTab, win.sampleTab, win.pointTab, win.ubTab, win.filesTab):
+            win.showTab(widget)
+            assert onTop(win, widget), widget
+    finally:
+        win.tabs.setCurrentIndex(shown)
+        win.detector2DTabs.setCurrentIndex(inner)
+
+
+@guiTest
+def test_show_in_viewer_brings_the_3d_viewer_forward_from_the_point_detector():
+    QtWidgets, QtCore = gui().QtWidgets, gui().QtCore
+    win = emptyWindow()
+    viewer, shown = win.viewerTab, win.tabs.currentIndex()
+    saved = viewer.viewer
+    seen = []
+    viewer.viewer = object()
+    viewer.peaksChanged = lambda *args: None
+    viewer.showPeak = seen.append
+    rows, tableRows = list(win.integrateTab.rows), win.integrateTab.table.rowCount()
+    try:
+        win.integrateTab.rows = [{'hkl': (1, 0, 0), 'q': np.array([1.0, 0.0, 0.0])}]
+        win.integrateTab.table.setRowCount(1)
+        item = QtWidgets.QTableWidgetItem('1 0 0')
+        item.setData(QtCore.Qt.UserRole, 0)
+        win.integrateTab.table.setItem(0, 0, item)
+        win.tabs.setCurrentWidget(win.pointTab)
+        win.integrateTab.showInViewer(0, 0)
+        assert seen and seen[0]['hkl'] == (1, 0, 0)
+        assert onTop(win, viewer) and COMPLAINTS == [], COMPLAINTS
+    finally:
+        del viewer.peaksChanged, viewer.showPeak
+        viewer.viewer = saved
+        win.integrateTab.rows = rows
+        win.integrateTab.table.setRowCount(tableRows)
         win.tabs.setCurrentIndex(shown)
 
 

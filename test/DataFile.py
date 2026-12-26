@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 from DMCpyZEBRA import DataFile,_tools
 import os.path
 import numpy as np

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The read-only real scans of the local real-data tests, asked for by role.
 
 Which scans these are (their file numbers, what their headers say, their frames, and the cell and spots of the sample)

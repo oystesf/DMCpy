@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """Tests of the compiled kernels and of the single-crystal cuts built on them.
 
 The references are numpy itself (np.histogramdd, a plain loop over the scan

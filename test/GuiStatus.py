@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The status bar of the window: a long message and the fixed line of what the numbers of the panel are not (UNVERIFIED
 geometry ...) never share space; each is cut with '...' to the room it has, and says all of itself in its tooltip. Nothing
 is read from data. Needs PyQt5 or PySide2."""

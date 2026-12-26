@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A broken settings file does not stop the window: a section of zebra_gui_config.json that is not of the kind the window
 writes (null, a string or a list where a dict belongs, a word where a number belongs) takes its default, the rest is used,
 and a message says which took its default. Made-up settings only. Needs PyQt5 or PySide2."""

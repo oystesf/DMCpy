@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A UB from the cell and the peaks alone (autoUB, UB.autoIndex, the threshold of UB.searchVolume).
 
 Synthetic peak lists as the flat panel gives them: the reflections within a band of elevations, |Q| off by a common

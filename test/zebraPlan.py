@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The functions the planner of DMC calls, for the lit part of a flat panel where its arm stands: against brute force."""
 import ast
 import os

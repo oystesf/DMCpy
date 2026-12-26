@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """The projection vectors of the Sample tab and the orientation of the Planner tab.
 
 Driven offscreen, as test/GuiTabs.py. Needs PyQt5 or PySide2 and the tutorial

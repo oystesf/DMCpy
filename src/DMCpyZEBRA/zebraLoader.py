@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Reading ZEBRA area-detector files, normal beam ('nb') and bisecting ('bi').
 
 Everything is given as it is stored. A file that does not have what a scan must

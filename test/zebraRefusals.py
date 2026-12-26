@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """What is refused, left out or said for a ZEBRA scan. Made-up files."""
 import ast
 import contextlib

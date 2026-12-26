@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """Tests of DMCpy.UB against a forward model of the instrument.
 
 None of these needs data files. The forward model below is written from the

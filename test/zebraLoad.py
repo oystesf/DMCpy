@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Loading a ZEBRA scan: frames, monitor, masks, counts, background, and what is said about them. Made-up files.
 Numbers are compared with numpy, on the counts as they were written."""
 import contextlib

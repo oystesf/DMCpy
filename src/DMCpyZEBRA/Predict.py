@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 import tkinter as tk
 from DMCpyZEBRA import DataSet, TasUBlibDEG, DataFile, Sample
 import numpy as np

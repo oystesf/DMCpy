@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Bisecting scans on the flat panel of ZEBRA (with the cradle, the 2D detector is used in bisecting mode as well). A scan
 whose crystal turns about the vertical axis, an omega-scan at any chi and phi or a phi-scan at chi 0 or 180, is a
 normal-beam scan with an effective UB and A3 (Integration._axisFrame), exactly. A phi-scan at another chi is a

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """DMCpyZEBRA.gui.dmccore: the catalogue of a data folder, the experiment planner
 and the refinement of a peak position.
 

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 from xml.dom.minidom import Attr
 
 from DMCpyZEBRA import DataSet

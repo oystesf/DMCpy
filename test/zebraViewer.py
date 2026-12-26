@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The 3D viewer on ZEBRA scans, and the button that takes the UB of the file. Made-up files and volumes."""
 import os
 import tempfile

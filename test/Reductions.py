@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """Reductions of made-up scans and subtraction of a background. The files are written here with known counts and monitors; no data needed."""
 import pytest as _pytest
 _pytest.skip("DMC's files: this package reads ZEBRA files only", allow_module_level=True)

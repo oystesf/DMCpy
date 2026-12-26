@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The detector of ZEBRA: a flat panel on an arm. UNVERIFIED.
 
 The panel is flat and tilts rigidly with the arm when nu is raised, so that it keeps facing the sample. That is assumed,

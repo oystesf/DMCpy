@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The Files tab of the GUI on ZEBRA files: which files are found, what is read from their headers, what is said about the
 ones that cannot be read, and loading one. Made-up folders."""
 import os

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Two figures of the GUI: the panel of the interactive viewer summed over 2theta has the scan along x and nu up (turned 90
 degrees from the scan up and nu along x), and the grid of the reciprocal lattice on a 2D cut is at whole h, k, l, step 1, or
 step 2 where the lines of step 1 would be closer than a few pixels on the screen. Made-up numbers only; the 2D cut test needs

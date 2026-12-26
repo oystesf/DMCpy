@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """(ZEBRA) The calibration of the panel set by hand, the UB from another file, and the cell of the UB."""
 import hashlib
 import os

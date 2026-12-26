@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """The height of the scattering centre from the bend of powder lines.
 
 Needs a powder file of the tutorial data (dmc2022n001285.hdf), looked for

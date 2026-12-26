@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The detector of ZEBRA as a flat panel that tilts with the arm (assumed, not measured), and what is refused
 because it is for the upright cylinder of DMC. Made-up files."""
 import os

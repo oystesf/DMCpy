@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """Collect peaks in the 3D viewer: click on the slice, measure, index, send to the UB tab and Integrate.
 
 Offscreen, tutorial scans (skipped without them).  The clicks are real matplotlib mouse events through the canvas.

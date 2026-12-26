@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MPL-2.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A UB from the cell and the peaks alone, for a crystal that is not aligned or one that is aligned in a plane.
 
 - Not aligned (`findUB` without `plane`): `UB.autoIndex`, pairs of peaks

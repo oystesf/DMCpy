@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """Pixels that have no calibration value (NaN), as the last segment of the detector in the calibration of 2024.
 
 In cut1D, cutQPlane and sumDetector, and in what is made from them, such a pixel is left out. df.mask, the grids, every result that is

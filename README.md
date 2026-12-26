@@ -92,4 +92,4 @@ graphical front end on ZEBRA are by Øystein S. Fjellvåg.
 
 ## License
 
-Mozilla Public License 2.0 (see `LICENSE`).
+GPL-3.0-or-later (see `LICENSE`); the files that come from DMCpy are MPL-2.0 (see `LICENSE-MPL-2.0`), as the SPDX line at the top of each file says.

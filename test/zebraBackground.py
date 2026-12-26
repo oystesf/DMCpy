@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Differences of scans with their errors, the frame numbers of the interactive viewer, cells and UB at loading, and what is
 said. Numbers are compared with numpy, on the counts as they were written."""
 import json

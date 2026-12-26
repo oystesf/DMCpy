@@ -1,6 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Files and scans that must not be accepted as they are, and what is said about them.
 
-Among them the cases a review of the loader found, and mistakes an earlier suite did not notice.
+Among them edge cases of the loader.
 """
 import io
 import os

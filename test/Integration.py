@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """Tests of DMCpy.Integration against a forward model of the measurement.
 
 The geometry is that of a real tutorial scan (pixel positions, A3 steps,
@@ -1768,3 +1769,127 @@ def test_adaptive_with_no_reflection_located_is_the_box_also_where_the_box_gives
     assert adaptive['intensity'] == box['intensity'] and adaptive['sigma'] == box['sigma'], (
         adaptive['intensity'], box['intensity'], adaptive['sigma'], box['sigma'])
     assert adaptive.get('trimmed') == box['trimmed'], (adaptive.get('trimmed'), box['trimmed'])
+
+# --- the rules DMCpy has on DMC as well: never a background of 0 where the window is wider than the scan, adaptive's
+# flag from its own box, and the full box named where no reflection is located
+
+
+def test_a_window_wider_than_the_scan_gives_no_intensity_unless_a_fit_has_flat_steps_beside_the_peak():
+    df = scan()
+    if df is None:
+        return skip()
+    k = float(df.Ki)
+    a3 = np.asarray(df.A3, dtype=float)
+    middle = a3[len(a3) // 2]
+    step = float(np.median(np.abs(np.diff(a3))))
+    blob = (qAt(df, middle + 0.05, 80.0, 0.5), 0.010, 0.3)
+    put(df, synthetic(df, [blob], flat=3.0e-5))
+    expected = 0.3 * trueLorentz(80.0, 0.5) / k
+    fitted = Integration.integrate([df], np.eye(3), [blob[0]], method='profile')[0]
+    # a short scan of the steps inside the window, with flat steps beside the peak; and one of the peak alone
+    beside = np.flatnonzero(np.abs(a3 - middle) <= 0.8 * fitted['a3HalfWidth'])
+    alone = np.flatnonzero(np.abs(a3 - fitted['centre']) <= Integration.SIDE_WIDTHS * fitted['width'] + step)
+    for method in ('box', 'profile', 'intArea', 'adaptive'):
+        # the whole scan: background on both sides, and the number as before
+        whole = Integration.integrate([df], np.eye(3), [blob[0]], method=method)[0]
+        assert np.isfinite(whole['intensity']) and not whole.get('noBackground'), method
+        assert 'noBackground' not in Integration.flags(whole) and whole.get('backgroundFrom') is None
+        assert abs(whole['intensity'] / expected - 1.0) < 0.01, method
+        for steps in (beside, alone):
+            short = Part(df, steps, 'short')
+            r = Integration.integrate([short], np.eye(3), [blob[0]], method=method)[0]
+            if steps is beside and method != 'box':
+                # profile and intArea: the fitted line on the flat steps; adaptive: its own narrower window has ends
+                assert not r.get('noBackground') and abs(r['intensity'] / expected - 1.0) < 0.01, (method, r['intensity'])
+                assert r.get('backgroundFrom') == ('fit' if method in ('profile', 'intArea') else None), method
+                if method in ('profile', 'intArea'):
+                    assert min(r['backgroundSteps']) >= Integration.SIDE_STEPS
+            else:
+                # no background, so no number (not one with a background of 0)
+                assert r.get('noBackground') is True and 'noBackground' in Integration.flags(r), (method, r['intensity'])
+                assert np.isnan(r['intensity']) and np.isnan(r['sigma']) and np.isnan(r['F2']), method
+                assert Integration._measured([r], False) == []
+                if method in ('profile', 'intArea'):
+                    assert min(r['backgroundSteps']) < Integration.SIDE_STEPS
+            # the window is drawn as far as the scan goes
+            edge = 0.5 * step + 1e-6
+            views = Integration.regionImages(short, r)
+            for x, _y, _kind in views['outlines']['a3Height']:
+                assert a3[steps].min() - edge <= min(x) and max(x) <= a3[steps].max() + edge, (method, min(x), max(x))
+
+
+def test_adaptive_takes_its_noBackground_flag_from_its_own_box():
+    """Zebra's adaptive once kept the flag of a refused first pass on the number of its second box. Here: in one short
+    scan a narrow reflection that is located and a broad one whose first pass has no background; the window adaptive
+    gives the broad one, from the narrow one, has a background, so a number and no flag."""
+    df = scan()
+    if df is None:
+        return skip()
+    a3 = np.asarray(df.A3, dtype=float)
+    middle = a3[len(a3) // 2]
+    narrow = (qAt(df, middle + 0.05, 80.0, 0.5), 0.006, 0.3)
+    broad = (qAt(df, middle + 0.05, 50.0, -1.0), 0.012, 0.3)
+    put(df, synthetic(df, [narrow, broad], flat=3.0e-5))
+    short = Part(df, np.flatnonzero(np.abs(a3 - middle - 0.05) <= 1.6), 'short')
+    first = Integration.integrate([short], np.eye(3), [narrow[0], broad[0]], method='profile')
+    assert not first[0].get('noBackground') and first[1].get('noBackground') is True
+    last = Integration.integrate([short], np.eye(3), [narrow[0], broad[0]], method='adaptive')
+    assert all(np.isfinite(r['intensity']) and r.get('noBackground') is False for r in last), last
+    assert all('noBackground' not in Integration.flags(r) for r in last)
+
+
+FAINT = [(95.0, 60.0, 0.5), (120.0, 100.0, -1.0)]          # A3, gamma, nu of two made-up reflections
+
+
+def faint(df, name, rng, total=0.0):
+    """A copy of the tutorial scan with counts and their noise in which the two reflections of FAINT cannot be located
+    (above a transition, say), or with total=0.2 one in which they can."""
+    import copy
+    one = copy.copy(df)
+    q = [qAt(df, *place) for place in FAINT]
+    one._counts = rng.poisson(synthetic(df, [(p, 0.010, total) for p in q] if total else [], flat=3.0e-5)).astype(float)
+    one.mask = _cache['mask'].copy()
+    one.fileName = name
+    return one, q
+
+
+def test_adaptive_with_no_reflection_located_takes_the_full_box_and_says_in_which_files_with_and_without_a_reference():
+    """As ZEBRA's test of the same name: where no reflection is located, adaptive falls back to the full box and says so."""
+    df = scan()
+    if df is None:
+        return skip()
+    import copy
+    rng = np.random.default_rng(5)
+    one, q = faint(df, 'dmc2026n000001.hdf', rng)
+    two = copy.copy(one)                    # a second file with the same counts (and no second copy of them in memory)
+    two.fileName = 'dmc2026n000002.hdf'
+    files = [one, two]
+    fits = Integration.integrate(files, np.eye(3), q, method='profile')
+    assert not any(not r['badFit'] and r['intensity'] > 10.0 * r['sigma'] for r in fits)        # nothing located
+    box = Integration.integrate(files, np.eye(3), q, method='box')
+    plain = Integration.integrate(files, np.eye(3), q, method='adaptive')
+    # a window from elsewhere, 0.3 degrees off the prediction: not used, as there is no width here
+    reference = dict((tuple(h), (place[0] + 0.3, 0.1)) for h, place in zip(q, FAINT))
+    given = Integration.integrate(files, np.eye(3), q, method='adaptive', reference=reference)
+    assert len(box) == len(plain) == len(given) == 4
+    for b, p, g in zip(box, plain, given):
+        for r in (p, g):
+            # the full box: the window of the radii, the box's number, and its line drawn from the box's centre
+            assert r['noneLocated'] is True and r['window'] == r['a3HalfWidth'] and r['centre'] is None and r['width'] is None
+            assert np.array_equal([r['intensity'], r['sigma']], [b['intensity'], b['sigma']], equal_nan=True)
+            assert r['lineOrigin'] == b['lineOrigin'] and not r.get('fromReference')
+        assert g['referenceNotUsed'] is True and not p.get('referenceNotUsed')
+    said = Integration.fullBoxMessage(plain)
+    assert 'dmc2026n000001.hdf' in said and 'dmc2026n000002.hdf' in said and 'no reflection located' in said
+    assert 'full box' in said and 'reference' not in said
+    assert 'not the window of the reference' in Integration.fullBoxMessage(given)
+    # one scan in which they are located: the faint one takes their width, no full box and nothing to say
+    strong, _q = faint(df, 'dmc2026n000003.hdf', rng, total=0.2)
+    both = Integration.integrate([strong, one], np.eye(3), q, method='adaptive')
+    assert not any(r['noneLocated'] for r in both) and Integration.fullBoxMessage(both) == ''
+    assert all(r['width'] is not None for r in both if r['fileIndex'] == 1)
+    for r in box + both:
+        assert not r.get('noneLocated') and not r.get('referenceNotUsed')
+    # a series with a reference file runs the same path: there the reference file has them located, so nothing is said
+    rows = Integration.series([strong, one], np.eye(3), q, parameter='file', method='adaptive', reference=0)
+    assert Integration.fullBoxMessage(rows) == '' and any(r['fromReference'] for r in rows)

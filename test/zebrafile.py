@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A ZEBRA file made in memory: nothing is written to disk."""
 import io
 

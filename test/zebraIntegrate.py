@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Integration on the flat panel of ZEBRA (UNVERIFIED geometry, flatPanel) against a forward model written from what a pixel
 counts, not from the functions under test:
 

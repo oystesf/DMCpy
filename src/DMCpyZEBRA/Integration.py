@@ -36,7 +36,7 @@ normalization, are left out. For a reflection of total weight S in Q
                allow, and what it holds beyond the peak is noise. Where no
                reflection of the files integrated together is located, every
                one takes the full box (also where a reference gives a
-               window); on ZEBRA the results say so (noneLocated).
+               window); the results say so (noneLocated).
 
 The limits are not chosen reflection by reflection from its own counts, as
 Lehmann and Larsen (1974) do by minimising sigma(I)/I: on a forward model with
@@ -1626,13 +1626,12 @@ def _box(cut, centre, half, background):
               'masked': 1.0 - (used + (0 if getattr(cut, 'taken', None) is None else cut.taken.sum(axis=(1, 2))))[
                   np.abs(x) <= half].sum() / float(max((np.abs(x) <= half).sum() * pixels, 1)),
               'intensity': float('nan'), 'sigma': float('nan'), '_spot': None, '_widths': None}
-    if not flatPanel.CYLINDER:
-        # (ZEBRA) said every time, so that adaptive's second box, with a window that has a background, clears the flag
-        answer['noBackground'] = False
+    # said every time, so that adaptive's second box, with a window that has a background, clears the flag
+    answer['noBackground'] = False
     if not peak.any():
         return answer, None
-    if background and not ends.any() and not flatPanel.CYLINDER:
-        # (ZEBRA) the window is wider than the scan: no background, and so no intensity (never a background of 0)
+    if background and not ends.any():
+        # the window is wider than the scan: no background, and so no intensity (never a background of 0)
         answer.update(background=float('nan'), noBackground=True)
         return answer, None
     # the estimate is linear in the per-step sums, so its variance follows
@@ -3704,11 +3703,10 @@ def integrate(ds, ub, hkls, method=None, radial=RADIAL, transverse=TRANSVERSE, v
         for found, cut, centre, half, step, noPeak in fitted:
             asBoxOf[id(found)] = found.pop('_asBox', None)
             found['badFit'] = None
-            # (ZEBRA) the number is that of the box: its background is not the line of the fit
+            # the number is that of the box: its background is not the line of the fit
             found.pop('backgroundFrom', None)
             found.pop('backgroundSteps', None)
-            if not flatPanel.CYLINDER:
-                found['noneLocated'] = not located          # (ZEBRA) said with the files: fullBoxMessage
+            found['noneLocated'] = not located          # said with the files: fullBoxMessage
         if not located:
             # no reflection says how wide a rocking curve is: the box as it is
             for found, cut, centre, half, step, noPeak in fitted:
@@ -3723,9 +3721,8 @@ def integrate(ds, ub, hkls, method=None, radial=RADIAL, transverse=TRANSVERSE, v
                         found['_kept'], found['_widths'] = found.get('_widths'), None
                     if asBox[2] is not None:
                         found['_trim'] = asBox[2]
-                if not flatPanel.CYLINDER:
-                    # (ZEBRA) also where a reference gave a window: that window is not used, and the line is the box's
-                    found.update(referenceNotUsed=bool(found.pop('fromReference', False)), lineOrigin=float(centre))
+                # also where a reference gave a window: that window is not used, and the line is the box's
+                found.update(referenceNotUsed=bool(found.pop('fromReference', False)), lineOrigin=float(centre))
     if located:
         if True:
             # the width of a rocking curve: a part that is an angle (mosaic)
@@ -4717,8 +4714,8 @@ def regionImages(df, result, margin=0.5, solidAngle=True):
         for blocked in region['blocked']:               # no background from the side a neighbour is on
             whole[1 if blocked > 0 else 0] = a0 + blocked * halfA3
         spans = {'peak': [(middle - half, middle + half), None, None], 'background': [tuple(whole), None, None]}
-        if not flatPanel.CYLINDER:      # (ZEBRA) the window as far as the scan goes
-            spans['peak'][0] = (max(middle - half, whole[0]), min(middle + half, whole[1]))
+        # the window as far as the scan goes
+        spans['peak'][0] = (max(middle - half, whole[0]), min(middle + half, whole[1]))
         if result.get('method') in ('profile', 'intArea'):
             # a fit to every step of the window: there is no part of it that
             # is peak and another that is background
